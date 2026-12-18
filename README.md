@@ -39,8 +39,11 @@ integration code, not an official Sentry plugin framework. It uses Sentry's
 existing authentication, repository associations and integration credentials.
 
 Open **`/stoopwatch/<organization-id-or-slug>/<issue-id>/`** on your Sentry host.
-This page provides Investigate, Refine brief, Download, Cancel, Refresh and project
-repository links. It does not ungate or rename Sentry's native Autofix sidebar.
+This page provides Investigate, Refine brief, Download, Cancel, Refresh, project
+repository links and **Hunch settings**. The settings page selects models per
+project and stage, manages organization model profiles and endpoints, and edits
+project instructions and MCP selections. See the [configuration guide](docs/configuration.md).
+It does not ungate or rename Sentry's native Autofix sidebar.
 No automatic navigation link is injected into Sentry's frontend.
 
 ## Deployment requirements
@@ -48,8 +51,9 @@ No automatic navigation link is injected into Sentry's frontend.
 One dedicated container runs the HTTP service, workers, agent subprocesses and
 configured stdio MCP processes. Multiple Stoopwatch pods share PostgreSQL, whose
 queue and fenced leases prevent concurrent ownership of a command. Pods must use
-compatible application versions and the same project policies, model/MCP
-configuration and signing keys. Total concurrent commands are replicas multiplied
+compatible application versions and the same deployment configuration, signing
+keys and settings encryption key. UI settings are shared through PostgreSQL.
+Total concurrent commands are replicas multiplied
 by `worker_concurrency`. Each pod's database pool permits up to
 `max(4, worker_concurrency + 2)` connections, reserving capacity for lease and
 control operations during large transfers.
@@ -111,6 +115,12 @@ The [example configuration](config.example.json) references:
 | `SCM_RPC_SHARED_SECRET` | Native SCM RPC secret shared with Sentry |
 | `STOOPWATCH_GIT_PRIVATE_KEY` | Ed25519 PKCS#8 PEM; configure its public key in Sentry |
 | `ZAI_API_KEY` | Z.ai **Coding Plan** account key |
+| `STOOPWATCH_SETTINGS_ENCRYPTION_KEY` | Optional Fernet key, required to save API keys through the UI; shared by all backend pods |
+
+Deployment-defined profiles remain read-only in the UI. To manage profiles and
+project choices entirely there, start with `"profiles": {}` and `"projects": []`,
+provide the settings encryption key, then open **Hunch settings**. Infrastructure,
+signing keys and available MCP server definitions remain deployment configuration.
 
 The example uses `https://api.z.ai/api/coding/paas/v4` with `glm-5.3-flash`.
 Profiles support `provider: "openai"` or `"anthropic"`; OpenAI additionally selects
@@ -128,7 +138,9 @@ validation repairs (default **2**, also shown in the example); use 0 to reject a
 invalid report immediately. These repairs remain model calls and count toward
 `max_iterations` when configured. Provider HTTP retries remain disabled. A
 project's `stage_profiles` may choose profiles
-for `investigate` and `refine`. Restart the service after configuration changes.
+for `investigate` and `refine`. UI saves take effect without a restart; queued
+stages select current settings when they start. Restart the service after changing
+deployment configuration. See [configuration timing and credentials](docs/configuration.md).
 
 Use [Containerfile](Containerfile) with your normal OCI build pipeline. Install
 selected stdio MCP executables in that image too. The
@@ -207,13 +219,17 @@ stage selection are enforced. Only configure trusted read-only tools; processes
 share the pod's OS user and network access. Static headers/environment provide
 MCP authentication; interactive MCP OAuth enrollment is not implemented.
 
-Hunch automatically detects each repository's **`skills-lock.json`**, including
-v1/v2 integrity checks and supporting files. Git, local, npm and well-known sources
-are supported; npm archives are read without running an installer or package
-scripts. Skills are verified and checkpointed across refinements. Individual
+Hunch detects each repository's **`skills-lock.json`** and uses it to restore
+referenced skills into the workspace, checking v1/v2 integrity and preserving
+supporting files. Matching `.agents/skills/<name>` installations are reused
+without fetching their source again. **PydanticAI's official Skills capability** handles discovery,
+loading instructions and reading resources. The lockfile is an installation
+manifest, not a separate agent skill protocol. Git, local, npm and well-known
+sources are supported; npm archives are read without running an installer or
+package scripts. Verified skills are checkpointed across refinements. Individual
 failures are exposed instead of silently omitting context. Skill instructions do
-not grant tools or additional authority. Skill selection is versioned in the
-repository lock file; the shim UI manages repository links.
+not grant tools or additional authority; bundled scripts are not executed.
+Skill selection remains versioned in the repository lockfile.
 
 ## Briefs and storage
 

@@ -3,15 +3,13 @@
 import asyncio
 import io
 import json
-import os
 import tarfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
-from psycopg import AsyncConnection, sql
+from database_fixtures import database as database
 from test_agent import call, finish, response
 from workspace_fixtures import commit, git, repository
 
@@ -27,28 +25,6 @@ from stoopwatch.store import Store
 SCOPE = Scope(organization_id=41, project_id=59, group_id=71)
 PRINCIPAL = Principal(actor=Actor(type="user", id=73), organization_id=41, project_id=59)
 GUIDANCE = b"---\nname: investigation\ndescription: Fixture investigation guidance\n---\nDistinguish observed evidence from assumptions.\n"
-
-
-class PrivateDSN(str):
-    def __repr__(self):
-        return "'<disposable local PostgreSQL test database>'"
-
-
-@pytest.fixture
-async def database():
-    configured = os.getenv("STOOPWATCH_TEST_DATABASE_URL")
-    if not configured:
-        pytest.skip("Set STOOPWATCH_TEST_DATABASE_URL to a disposable *_test PostgreSQL database")
-    base = urlsplit(configured)
-    assert unquote(base.path).endswith("_test")
-    name = "stoopwatch_workflow_" + uuid4().hex + "_test"
-    admin = await AsyncConnection.connect(configured, autocommit=True)
-    await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    try:
-        yield PrivateDSN(urlunsplit((base.scheme, base.netloc, "/" + name, base.query, base.fragment)))
-    finally:
-        await admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
-        await admin.close()
 
 
 class Bridge:
@@ -122,7 +98,7 @@ class Model:
         stage = prompt.splitlines()[0].removeprefix("Stage: ")
         turns = [item for item in body["messages"] if item["role"] == "assistant"]
         if not turns:
-            calls = [call("list_source", {}, "files"), call("list_skills", {}, "skills")]
+            calls = [call("list_source", {}, "files"), call("repo_1_list_skills", {}, "skills")]
             return response(text=None, calls=calls)
         results = {}
         for item in body["messages"]:
@@ -134,11 +110,10 @@ class Model:
                 results[item["tool_call_id"]] = value
         path = next(item["path"] for item in results["files"]["entries"] if item["path"].endswith("/large.py"))
         if len(turns) == 1:
-            [skill] = results["skills"]
-            assert skill["status"] == "ready", f"Skill not restored for {stage}: {skill}"
+            [name] = results["skills"]["skills"]
             return response(text=None, calls=[call("read_source", {"path": path, "offset": 39980}, "source"),
-                                               call("read_skill", {"name": skill["name"]}, "guidance")])
-        assert "Distinguish observed evidence from assumptions." in results["guidance"]["content"]
+                                               call("repo_1_load_skill", {"name": name}, "guidance")])
+        assert "Distinguish observed evidence from assumptions." in results["guidance"]
         if stage not in self.skill_stages:
             self.skill_stages.append(stage)
         assert "VALUE = 1" in results["source"]["content"]

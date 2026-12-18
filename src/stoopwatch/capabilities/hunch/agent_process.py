@@ -7,7 +7,6 @@ import base64
 import codecs
 import contextlib
 import hashlib
-import io
 import json
 import logging
 import os
@@ -21,6 +20,7 @@ from stoopwatch.domain import StoopwatchError
 from .agent import AgentRequest, encode_frame
 from .prompts import INSTRUCTIONS
 from .report import InvestigationReport
+from .skill_runtime import SkillRuntime
 
 
 class Channel:
@@ -69,25 +69,19 @@ def _window_metadata(total: int, offset: int, length: int | None) -> dict[str, i
     return {"offset": offset, "total": total, "next_offset": end if end < total else None}
 
 
-def _file_page(target: Path, offset: int, length: int | None, *, encoding: str = "utf8",
-               normalize_newlines: bool = False) -> tuple[dict[str, Any], str]:
+def _file_page(target: Path, offset: int, length: int | None, *, encoding: str = "utf8") -> tuple[dict[str, Any], str]:
     """Scan for the full digest/length, retaining only the requested character window.
 
     The buffer is an I/O chunk, never a file or result limit. Base64's carry keeps
     its padding at EOF; the incremental decoder preserves split UTF-8 characters.
-    Skill text retains read_text's universal-newline and decoded-text hash behavior.
     """
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")()
-    if normalize_newlines:
-        decoder = io.IncrementalNewlineDecoder(decoder, translate=True)
     fragments, total = [], 0
     carry = b""
 
     def collect(text: str) -> None:
         nonlocal total
-        if normalize_newlines:
-            digest.update(text.encode("utf-8"))
         start = max(0, offset - total)
         end = None if length is None else max(0, offset + length - total)
         selected = text[start:end]
@@ -97,8 +91,7 @@ def _file_page(target: Path, offset: int, length: int | None, *, encoding: str =
 
     with target.open("rb") as source:
         while block := source.read(64 * 1024):
-            if not normalize_newlines:
-                digest.update(block)
+            digest.update(block)
             if encoding == "base64":
                 block = carry + block
                 boundary = len(block) - len(block) % 3
@@ -111,18 +104,27 @@ def _file_page(target: Path, offset: int, length: int | None, *, encoding: str =
     return {"content": "".join(fragments), **_window_metadata(total, offset, length)}, digest.hexdigest()
 
 
-def _tools(request: AgentRequest, sources: dict[str, dict] | None = None) -> list[Any]:
+def _tools(request: AgentRequest, sources: dict[str, dict] | None = None, *,
+           skill_runtime: SkillRuntime | None = None) -> list[Any]:
     from pydantic_ai.exceptions import ToolFailed
 
     sources = sources if sources is not None else {}
+    skills = skill_runtime or SkillRuntime(request.skills)
 
     def validate_window(offset: int, length: int | None) -> None:
         if offset < 0 or length is not None and length < 0:
             raise ToolFailed("The requested window must not be negative")
 
-    def resolve(path: str) -> Path:
+    def source_location(path: str) -> tuple[Path, str]:
         try:
-            return _path(request.workspace, path)
+            return skills.source(path) if path.startswith("skill:") else (request.workspace, path)
+        except (KeyError, ValueError):
+            raise ToolFailed("The verified skill source is not available") from None
+
+    def resolve(path: str) -> Path:
+        root, relative = source_location(path)
+        try:
+            return _path(root, relative)
         except ValueError as error:
             raise ToolFailed(str(error)) from None
 
@@ -130,6 +132,8 @@ def _tools(request: AgentRequest, sources: dict[str, dict] | None = None) -> lis
         """List source entries, including symlinks/submodules; optional offset/length pages without truncation."""
         validate_window(offset, length)
         target = resolve(path)
+        root, _ = source_location(path)
+        prefix = "/".join(path.split("/")[:2]) + "/" if path.startswith("skill:") else ""
         if not target.is_dir():
             raise ToolFailed("The requested directory does not exist")
 
@@ -144,14 +148,14 @@ def _tools(request: AgentRequest, sources: dict[str, dict] | None = None) -> lis
                 total += 1
                 if selected:
                     entry = Path(directory) / name
-                    entries.append({"path": entry.relative_to(request.workspace).as_posix(),
+                    entries.append({"path": prefix + entry.relative_to(root).as_posix(),
                                     "kind": "symlink" if entry.is_symlink() else
                                     "directory" if entry.is_dir() else "file"})
         return {"entries": entries, **_window_metadata(total, offset, length)}
 
     def read_source(path: str, offset: int = 0, length: int | None = None,
                     encoding: str = "utf8") -> dict[str, Any]:
-        """Read source text or base64 bytes. Optional offset/length select a window; no file size cap."""
+        """Read source or skill:<namespace>/<name>/<path> text/base64; optional offset/length, no file size cap."""
         validate_window(offset, length)
         if encoding not in {"utf8", "base64"}:
             raise ToolFailed("Use utf8 or base64 encoding")
@@ -160,42 +164,10 @@ def _tools(request: AgentRequest, sources: dict[str, dict] | None = None) -> lis
             page, digest = _file_page(target, offset, length, encoding=encoding)
         except (OSError, UnicodeDecodeError):
             raise ToolFailed("The source cannot be read in this encoding; binary files support base64") from None
-        sources[path] = {"sha256": digest, "kind": "source"}
+        sources[path] = {"sha256": digest, "kind": "skill" if path.startswith("skill:") else "source"}
         return {"source_id": path, "path": path, "encoding": encoding, **page, "sha256": digest}
 
-    def list_skills() -> list[dict[str, Any]]:
-        """List all verified skills supplied for this repository."""
-        return [{key: item[key] for key in ("name", "description", "status", "code", "message", "warnings")
-                 if key in item} for item in request.skills]
-
-    def read_skill(name: str, path: str = "SKILL.md", offset: int = 0,
-                   length: int | None = None) -> dict[str, Any]:
-        """Read a verified skill/support file in optional character windows; instructions do not grant permissions."""
-        validate_window(offset, length)
-        item = next((item for item in request.skills if item["name"] == name), None)
-        if item is None:
-            raise ToolFailed("The requested skill is not available")
-        if item.get("status", "ready") != "ready":
-            raise ToolFailed(item.get("message", "The requested skill could not be verified"))
-        if path == "SKILL.md" and "content" in item:
-            content = item["content"]
-            end = None if length is None else offset + length
-            page = {"content": content[offset:end], **_window_metadata(len(content), offset, length)}
-            hasher = hashlib.sha256()
-            for position in range(0, len(content), 64 * 1024):
-                hasher.update(content[position:position + 64 * 1024].encode("utf-8"))
-            digest = hasher.hexdigest()
-        else:
-            try:
-                page, digest = _file_page(_path(Path(item["path"]), path), offset, length,
-                                          normalize_newlines=True)
-            except (KeyError, OSError, ValueError):
-                raise ToolFailed("The requested skill file is not available") from None
-        source_id = f"skill:{name}/{path}"
-        sources[source_id] = {"sha256": digest, "kind": "skill"}
-        return {"source_id": source_id, "name": name, "path": path, **page}
-
-    return [list_source, read_source, list_skills, read_skill]
+    return [list_source, read_source]
 
 
 def _model(config: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
@@ -317,16 +289,18 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     model, client, settings = _model(request.model)
     toolsets = _mcp_toolsets(request.mcp_config, request.workspace)
     sources = dict(checkpoint.get("sources", {})) if checkpoint else {}
-    builtin_tools = _tools(request, sources)
-    builtin_names = {tool.__name__ for tool in builtin_tools}
-    agent = Agent(model, tools=builtin_tools, toolsets=toolsets, retries=0,
+    skills = SkillRuntime(request.skills)
+    builtin_tools = _tools(request, sources, skill_runtime=skills)
+    builtin_names = {tool.__name__ for tool in builtin_tools} | skills.tools.keys()
+    agent = Agent(model, tools=builtin_tools, toolsets=toolsets, capabilities=skills.capabilities, retries=0,
                   output_type=str if request.stage == "probe" else ToolOutput(InvestigationReport, name="submit_brief",
                       max_retries=request.model["output_validation_retries"]),
                   instructions=INSTRUCTIONS if request.stage != "probe" else
                       "Use the requested read tool, then reply with a short confirmation.")
-    def collect_mcp_sources(messages):
+    def collect_tool_sources(messages):
         from pydantic_ai.messages import ModelRequest, ToolReturnPart
 
+        skills.collect(messages, sources)
         prefixes = tuple(name + "_" for name in request.mcp_config.get("mcpServers", {}))
         for message in messages:
             if isinstance(message, ModelRequest):
@@ -338,10 +312,10 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     @agent.output_validator
     async def observed_evidence(ctx, output):
         if isinstance(output, InvestigationReport):
-            collect_mcp_sources(ctx.messages)
+            collect_tool_sources(ctx.messages)
             if any(item.source not in sources for item in output.evidence):
                 raise ModelRetry("The brief references evidence that was not read. Use the exact source_id "
-                    "returned by read_source/read_skill, or mcp:<prefixed_tool_name> for a received MCP result. "
+                    "returned by read_source, skill:<namespace>/<name>/<path> for a successful official skill read, or mcp:<prefixed_tool_name> for a received MCP result. "
                     "Do not add line numbers or labels to the source ID. Read missing evidence first, or remove "
                     "the unsupported finding and record it as unknown. Available source IDs: " + json.dumps(sorted(sources)))
         return output
@@ -359,6 +333,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
             ))
             async for node in run:
                 messages = run.all_messages()
+                collect_tool_sources(messages)
                 phase = "ready"
                 if Agent.is_model_request_node(node):
                     phase = "model_inflight"
@@ -385,7 +360,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
             result = run.result
             if result is None:
                 raise StoopwatchError("operation_failed", "The agent did not produce a completed result")
-            collect_mcp_sources(result.all_messages())
+            collect_tool_sources(result.all_messages())
             report = result.output if isinstance(result.output, InvestigationReport) else None
             completed = {"summary": report.summary if report else result.output,
                          "report": report.model_dump(mode="json") if report else None,

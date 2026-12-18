@@ -108,6 +108,7 @@ async def test_catalog_exact_endpoint_and_no_fallback_capacities(tmp_path):
 
 async def test_signed_ingress_binds_actor_and_scope_and_current_permissions():
     service = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), secrets=[SECRET],
+        configuration=SimpleNamespace(project=AsyncMock(return_value=configuration().projects[0])),
         bridge=SimpleNamespace(authorize=AsyncMock(), call=AsyncMock()),
         store=SimpleNamespace(submit=AsyncMock(return_value=Accepted(1, uuid4(), 1)), read=AsyncMock(), cancel=AsyncMock()),
         activity=Activity(stream=io.StringIO()))
@@ -134,6 +135,7 @@ async def test_cancel_ingress_preserves_receipt_status_and_idempotency_key(statu
     receipt = {"cancelled": cancelled, "status": status, "revision": 4}
     output = io.StringIO()
     service = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), secrets=[SECRET],
+        configuration=SimpleNamespace(project=AsyncMock(return_value=configuration().projects[0])),
         bridge=SimpleNamespace(authorize=AsyncMock()),
         store=SimpleNamespace(cancel=AsyncMock(return_value=receipt)), activity=Activity(stream=output))
     app = create_app(configuration(), services=service)
@@ -204,7 +206,10 @@ async def test_unavailable_http_skill_does_not_hide_other_locked_skills(tmp_path
         "missing": {"sourceType": "download", "source": "https://missing.example/SKILL.md", "computedHash": "0" * 64},
     }}))
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404)))
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+    # Patch only the workflow's client factory, not HTTPX's public class used
+    # by SDK runtime type annotations during lazy imports.
+    monkeypatch.setattr("stoopwatch.capabilities.hunch.workflow.httpx",
+                        SimpleNamespace(AsyncClient=lambda **_: client, HTTPError=httpx.HTTPError))
     workflow = Workflow(configuration(), None, None, None, Activity(stream=io.StringIO()))
     values = await SkillsResolver(tmp_path / "sources", AsyncMock(), workflow._fetch_skill).restore(workspace, tmp_path / "skills")
     assert {item["name"]: item["status"] for item in values} == {"good": "ready", "missing": "error"}
@@ -245,7 +250,9 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
     service.bridge = SimpleNamespace(authorize=AsyncMock(), repository=AsyncMock(return_value=identity),
         call=AsyncMock(return_value={"repositories": [{"repository_id": 91}]}))
     service.client = SimpleNamespace(aclose=AsyncMock())
-    workflow = Workflow(settings, service.store, service.bridge, None, service.activity)
+    service.configuration = SimpleNamespace(project=AsyncMock(return_value=project))
+    workflow = Workflow(settings, service.store, service.bridge, None, service.activity,
+                        configuration=service.configuration)
     service.workflow = Capabilities({"hunch": workflow})
     return service, brief
 

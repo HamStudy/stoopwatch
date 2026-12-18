@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 
-from .domain import Scope, StoopwatchError, StrictModel
+from .domain import StoopwatchError, StrictModel
 
 
 class EnvironmentSecret(StrictModel):
@@ -58,11 +58,11 @@ def http_url(value: str) -> str:
     return value.rstrip("/")
 
 
-class ModelProfile(StrictModel):
+class ModelOptions(StrictModel):
+    """Shared nonsecret model configuration for deployment and UI profiles."""
     provider: Literal["openai", "anthropic"]
     model: str = Field(min_length=1)
     base_url: str
-    api_key: SecretReference
     api_mode: Literal["chat", "responses"] = "chat"
     catalog_provider: str | None = None
     catalog_model: str | None = None
@@ -76,6 +76,10 @@ class ModelProfile(StrictModel):
     sdk_profile: dict[str, Any] = Field(default_factory=dict)
 
     _url = field_validator("base_url")(http_url)
+
+
+class ModelProfile(ModelOptions):
+    api_key: SecretReference
 
 
 class MCPServer(StrictModel):
@@ -111,21 +115,28 @@ class RepositoryPolicy(StrictModel):
     verification_commands: list[str] = Field(default_factory=list)
 
 
-class ProjectPolicy(StrictModel):
-    organization_id: int = Field(gt=0)
-    project_id: int = Field(gt=0)
-    profile: str
+class ProjectConfiguration(StrictModel):
+    enabled: bool = True
+    profile: str | None = None
     stage_profiles: dict[Literal["investigate", "refine"], str] = Field(default_factory=dict)
+    instructions: str = ""
     repositories: list[RepositoryPolicy] = Field(default_factory=list)
     use_linked_repositories: bool = True
     mcp_servers: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def unique_repositories(self) -> "ProjectPolicy":
+    def unique_repositories(self) -> "ProjectConfiguration":
+        if self.enabled and not self.profile:
+            raise ValueError("Enabled projects require a default model profile")
         identifiers = [repo.repository_id for repo in self.repositories]
         if len(identifiers) != len(set(identifiers)):
             raise ValueError("Project repository IDs must be unique")
         return self
+
+
+class ProjectPolicy(ProjectConfiguration):
+    organization_id: int = Field(gt=0)
+    project_id: int = Field(gt=0)
 
 
 class SentrySettings(StrictModel):
@@ -142,8 +153,9 @@ class Settings(StrictModel):
     schema_version: Literal[1] = 1
     database: SecretReference
     sentry: SentrySettings
-    profiles: dict[str, ModelProfile]
-    projects: list[ProjectPolicy]
+    profiles: dict[str, ModelProfile] = Field(default_factory=dict)
+    projects: list[ProjectPolicy] = Field(default_factory=list)
+    settings_encryption_key: SecretReference | None = None
     mcp_servers: list[MCPServer] = Field(default_factory=list)
     work_root: Path = Path("/tmp/stoopwatch")
     catalog_url: str = "https://models.dev/api.json"
@@ -166,20 +178,14 @@ class Settings(StrictModel):
         if len(projects) != len(set(projects)):
             raise ValueError("Project policies must be unique")
         for project in self.projects:
-            if any(name not in self.profiles for name in [project.profile, *project.stage_profiles.values()]):
+            if any(name is not None and name not in self.profiles
+                   for name in [project.profile, *project.stage_profiles.values()]):
                 raise ValueError("Project references an unknown model profile")
             if any(name not in names for name in project.mcp_servers):
                 raise ValueError("Project references an unknown MCP server")
         if not self.work_root.is_absolute():
             raise ValueError("work_root must be an absolute writable scratch path")
         return self
-
-    def project(self, scope: Scope) -> ProjectPolicy:
-        for project in self.projects:
-            if (project.organization_id, project.project_id) == (scope.organization_id, scope.project_id):
-                return project
-        raise StoopwatchError("forbidden", "This Sentry project is not enabled in Stoopwatch")
-
 
 def load_settings(path: str | None = None) -> tuple[Settings, Path | None]:
     inline = os.environ.get("STOOPWATCH_CONFIG_JSON")

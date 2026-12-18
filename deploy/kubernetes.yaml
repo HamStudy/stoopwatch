@@ -3,6 +3,8 @@
 # For large source trees, mount a suitably sized disk volume at /scratch and set
 # work_root to /scratch/stoopwatch in the JSON configuration. Keep /tmp writable
 # for runtime dependencies. A scratch PVC is optional; PostgreSQL is persistent.
+# For UI-managed API keys, include STOOPWATCH_SETTINGS_ENCRYPTION_KEY in the
+# stoopwatch Secret. All replicas must share it; back it up separately from the DB.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

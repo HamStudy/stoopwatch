@@ -12,12 +12,17 @@ The external implementation agent owns edits, check execution and publication.
 - **Shared service:** validated configuration, signed ingress, activity reporting,
   PostgreSQL jobs/checkpoints and workers. A small capability dispatcher delegates
   workflow and artifact policy; persistence does not import Hunch.
+- **Configuration:** deployment defaults plus organization-scoped PostgreSQL
+  profiles and project overrides, current Sentry authorization, revision checks
+  and authenticated encryption of write-only model credentials. Shared model
+  option types serve deployment, UI validation and runtime selection.
 - **Hunch:** investigation/refinement transitions, evidence collection,
   read-only PydanticAI tool loop, validated public findings and one deterministic
   Markdown renderer. There is no parallel repair or publication implementation.
 - **SCM/workspaces:** Sentry integration identities, fetch-only Git grants and
   transport, recursive pinned checkouts, symlink-aware reads and reconstruction.
-- **Skills/models:** lock verification and source resolution, provider adapters,
+- **Skills/models:** lock verification and materialization feed the official
+  PydanticAI Harness Skills capability for discovery and resource access; provider adapters,
   catalog-backed capacities, configurable MCP definitions and filtered subprocess
   environments that omit signing/integration credentials. Processes still share
   the pod OS user; this is not a sandbox.

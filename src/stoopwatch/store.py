@@ -28,6 +28,9 @@ from stoopwatch.domain import (
     StoopwatchError,
 )
 
+from .configuration_store import SCHEMA as CONFIGURATION_SCHEMA
+from .configuration_store import ConfigurationStore
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS stoopwatch;
 CREATE TABLE IF NOT EXISTS stoopwatch.schema_version (
@@ -135,6 +138,7 @@ class Store:
         # for heartbeats and ingress even when every worker is transferring.
         self.pool = AsyncConnectionPool(dsn, open=False, max_size=max(4, worker_concurrency + 2),
                                         kwargs={"row_factory": dict_row})
+        self.configuration = ConfigurationStore(self.pool)
 
     async def open(self) -> None:
         await self.pool.open(wait=True)
@@ -143,6 +147,7 @@ class Store:
                 await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                                          ("stoopwatch:schema",))
                 await connection.execute(SCHEMA)
+                await connection.execute(CONFIGURATION_SCHEMA)
                 row = await (await connection.execute("SELECT version FROM stoopwatch.schema_version")).fetchone()
                 if row["version"] != 1:
                     raise StoopwatchError("conflict", "Unsupported Stoopwatch store schema version")

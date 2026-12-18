@@ -808,62 +808,6 @@ wheels = [
 ]
 
 [[package]]
-name = "stoopwatch"
-version = "0.2.0a1"
-source = { editable = "." }
-dependencies = [
-    { name = "httpx" },
-    { name = "pydantic" },
-    { name = "pyjwt", extra = ["crypto"] },
-]
-
-[package.optional-dependencies]
-agent = [
-    { name = "pydantic-ai-slim", extra = ["anthropic", "mcp", "openai"] },
-    { name = "pyicu" },
-    { name = "pyyaml" },
-]
-server = [
-    { name = "fastapi" },
-    { name = "psycopg", extra = ["binary", "pool"] },
-    { name = "sentry-sdk" },
-    { name = "uvicorn" },
-]
-test = [
-    { name = "asgi-lifespan" },
-    { name = "django" },
-    { name = "djangorestframework" },
-    { name = "msgspec" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "sentry-scm" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "asgi-lifespan", marker = "extra == 'test'", specifier = ">=2,<3" },
-    { name = "django", marker = "extra == 'test'", specifier = ">=5.2,<6" },
-    { name = "djangorestframework", marker = "extra == 'test'", specifier = ">=3.16,<4" },
-    { name = "fastapi", marker = "extra == 'server'", specifier = "==0.168.1" },
-    { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "msgspec", marker = "extra == 'test'", specifier = ">=0.20,<1" },
-    { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'server'", specifier = "==3.3.10" },
-    { name = "pydantic", specifier = ">=2.13.5,<3" },
-    { name = "pydantic-ai-slim", extras = ["openai", "anthropic", "mcp"], marker = "extra == 'agent'", specifier = "==2.82.0" },
-    { name = "pyicu", marker = "extra == 'agent'", specifier = ">=2,<3" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=9,<10" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1,<2" },
-    { name = "pyyaml", marker = "extra == 'agent'", specifier = ">=6,<7" },
-    { name = "ruff", marker = "extra == 'test'", specifier = ">=0.14,<1" },
-    { name = "sentry-scm", marker = "extra == 'test'", specifier = "==4.0.0" },
-    { name = "sentry-sdk", marker = "extra == 'server'", specifier = ">=2,<3" },
-    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.38,<1" },
-]
-provides-extras = ["server", "agent", "test"]
-
-[[package]]
 name = "openai"
 version = "3.72.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1029,6 +973,25 @@ wheels = [
 [package.optional-dependencies]
 email = [
     { name = "email-validator" },
+]
+
+[[package]]
+name = "pydantic-ai-harness"
+version = "0.82.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "genai-prices" },
+    { name = "httpx2" },
+    { name = "pydantic-ai-slim" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c3/7c/86551bb5601aa29ed7cabe2fd4f955967cb30d952b80c956c6b6f64fc0af/pydantic_ai_harness-0.82.0.tar.gz", hash = "sha256:e13acbb58d58815fcc78e3745f8864f703780e20a6428ef02026451ab4577944", size = 2482272, upload-time = "2026-12-16T22:56:26.851Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ca/66/28660a33e61c041d5b97c8474ce9fad6bcf2767449882412056cd747b2f6/pydantic_ai_harness-0.82.0-py3-none-any.whl", hash = "sha256:5f6d157b5fa68e22214e40f77965c217d235efd05209ecd174a74cd51c0f08da", size = 2943557, upload-time = "2026-12-16T22:56:12.703Z" },
+]
+
+[package.optional-dependencies]
+skills = [
+    { name = "pyyaml" },
 ]
 
 [[package]]
@@ -1523,6 +1486,64 @@ sdist = { url = "https://files.pythonhosted.org/packages/48/bb/3d8757f21e9a53d90
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl", hash = "sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4", size = 80571, upload-time = "2026-10-24T15:04:10.371Z" },
 ]
+
+[[package]]
+name = "stoopwatch"
+version = "0.2.0a2"
+source = { editable = "." }
+dependencies = [
+    { name = "cryptography" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
+]
+
+[package.optional-dependencies]
+agent = [
+    { name = "pydantic-ai-harness", extra = ["skills"] },
+    { name = "pydantic-ai-slim", extra = ["anthropic", "mcp", "openai"] },
+    { name = "pyicu" },
+]
+server = [
+    { name = "fastapi" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+    { name = "sentry-sdk" },
+    { name = "uvicorn" },
+]
+test = [
+    { name = "asgi-lifespan" },
+    { name = "django" },
+    { name = "djangorestframework" },
+    { name = "msgspec" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+    { name = "sentry-scm" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asgi-lifespan", marker = "extra == 'test'", specifier = ">=2,<3" },
+    { name = "cryptography", specifier = ">=46,<52" },
+    { name = "django", marker = "extra == 'test'", specifier = ">=5.2,<6" },
+    { name = "djangorestframework", marker = "extra == 'test'", specifier = ">=3.16,<4" },
+    { name = "fastapi", marker = "extra == 'server'", specifier = "==0.168.1" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "msgspec", marker = "extra == 'test'", specifier = ">=0.20,<1" },
+    { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'server'", specifier = "==3.3.10" },
+    { name = "pydantic", specifier = ">=2.13.5,<3" },
+    { name = "pydantic-ai-harness", extras = ["skills"], marker = "extra == 'agent'", specifier = "==0.82.0" },
+    { name = "pydantic-ai-slim", extras = ["openai", "anthropic", "mcp"], marker = "extra == 'agent'", specifier = "==2.82.0" },
+    { name = "pyicu", marker = "extra == 'agent'", specifier = ">=2,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=9,<10" },
+    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1,<2" },
+    { name = "ruff", marker = "extra == 'test'", specifier = ">=0.14,<1" },
+    { name = "sentry-scm", marker = "extra == 'test'", specifier = "==4.0.0" },
+    { name = "sentry-sdk", marker = "extra == 'server'", specifier = ">=2,<3" },
+    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.38,<1" },
+]
+provides-extras = ["server", "agent", "test"]
 
 [[package]]
 name = "tiktoken"

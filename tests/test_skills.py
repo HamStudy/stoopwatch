@@ -237,3 +237,132 @@ async def test_workflow_lock_change_replaces_only_a_fully_prepared_snapshot(tmp_
     assert changed and (Path(updated["path"]) / "SKILL.md").read_bytes() == changed_guidance
     assert not await asyncio.to_thread(Path(original["path"]).exists)
     assert len(list((root / "skills").iterdir())) == 1
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_matching_canonical_install_is_reused_without_network_including_aliases(tmp_path, version):
+    workspace = tmp_path / "project"
+    installed = workspace / ".agents/skills/repair"
+    installed.mkdir(parents=True)
+    files = {"SKILL.md": GUIDANCE, "references/detail.md": b"Project-specific detail."}
+    for path, content in files.items():
+        target = installed / path
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(content)
+    entry = {"source": "https://unreachable.invalid/skills.git", "sourceType": "gitlab",
+             "skillName": "upstream-name", "commit": "a" * 40, "computedHash": content_hash(files, version)}
+    lock(workspace, {"repair": entry}, version)
+
+    async def unavailable(*_):
+        raise AssertionError("A verified installed skill must not fetch or clone its upstream")
+
+    [result] = await SkillsResolver(tmp_path / "scratch", unavailable, unavailable).restore(
+        workspace, tmp_path / "prepared")
+    assert result["status"] == "ready" and result["commit"] == entry["commit"]
+    assert result["source"] == entry["source"] and result["source_type"] == "gitlab"
+    assert result["source_paths"]["SKILL.md"] == [".agents/skills/repair/SKILL.md"]
+    for path, content in files.items():
+        assert (Path(result["path"]) / path).read_bytes() == content
+    assert (installed / "SKILL.md").read_bytes() == GUIDANCE
+
+
+@pytest.mark.parametrize("existing", [b"modified", None])
+async def test_missing_or_changed_canonical_install_restores_recorded_source(tmp_path, existing):
+    workspace = tmp_path / "project"
+    source = workspace / "guidance"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_bytes(GUIDANCE)
+    installed = workspace / ".agents/skills/repair"
+    installed.mkdir(parents=True)
+    if existing is not None:
+        (installed / "SKILL.md").write_bytes(existing)
+    lock(workspace, {"repair": {"source": "guidance", "sourceType": "local",
+                               "computedHash": content_hash({"SKILL.md": GUIDANCE}, 2)}})
+    [result] = await SkillsResolver(tmp_path / "scratch", git).restore(workspace, tmp_path / "prepared")
+    assert result["status"] == "ready"
+    assert (Path(result["path"]) / "SKILL.md").read_bytes() == GUIDANCE
+    assert result["source_paths"]["SKILL.md"] == ["guidance/SKILL.md"]
+    # Investigation never changes the checked-out source or its installed skills.
+    if existing is not None:
+        assert (installed / "SKILL.md").read_bytes() == existing
+    else:
+        assert not (installed / "SKILL.md").exists()
+
+
+async def test_post_install_validation_rejects_invalid_alias_without_losing_other_skills(tmp_path):
+    workspace = tmp_path / "project"
+    (workspace / "guidance").mkdir(parents=True)
+    (workspace / "guidance/SKILL.md").write_bytes(GUIDANCE)
+    aliased = GUIDANCE.replace(b"name: repair", b"name: repair_alias")
+    lock(workspace, {
+        "repair_alias": {"source": "guidance", "sourceType": "local", "skillName": "repair",
+                         "computedHash": content_hash({"SKILL.md": aliased}, 2)},
+        "repair": {"source": "guidance", "sourceType": "local", "computedHash": content_hash({"SKILL.md": GUIDANCE}, 2)},
+    })
+    bad, good = await SkillsResolver(tmp_path / "scratch", git).restore(workspace, tmp_path / "prepared")
+    assert bad["status"] == "error" and bad["code"] == "invalid_skill"
+    assert bad["lock_name"] == "repair_alias" and not (tmp_path / "prepared/repair_alias").exists()
+    assert good["status"] == "ready" and good["name"] == good["lock_name"] == "repair"
+
+
+async def test_normalized_names_preserve_lock_identity_and_make_collisions_explicit(tmp_path):
+    workspace = tmp_path / "project"
+    (workspace / "guidance").mkdir(parents=True)
+    (workspace / "guidance/SKILL.md").write_bytes(GUIDANCE)
+    alias = "ｒｅｐａｉｒ"
+    installed = GUIDANCE.replace(b"name: repair", f"name: {json.dumps(alias, ensure_ascii=False)}".encode())
+    lock(workspace, {
+        alias: {"source": "guidance", "sourceType": "local", "skillName": "repair",
+                "computedHash": content_hash({"SKILL.md": installed}, 2)},
+        "repair": {"source": "guidance", "sourceType": "local", "computedHash": content_hash({"SKILL.md": GUIDANCE}, 2)},
+    })
+    good, conflict = await SkillsResolver(tmp_path / "scratch", git).restore(workspace, tmp_path / "prepared")
+    assert good["status"] == "ready" and good["name"] == "repair" and good["lock_name"] == alias
+    assert Path(good["path"]).name == alias
+    assert (Path(good["path"]) / "SKILL.md").read_bytes() == installed
+    assert conflict["code"] == "skill_name_conflict" and conflict["lock_name"] == "repair"
+    assert not (tmp_path / "prepared/repair").exists()
+
+
+async def test_official_optional_name_uses_original_directory_during_source_discovery(tmp_path):
+    workspace = tmp_path / "project"
+    guidance = b"---\ndescription: Working guidance\n---\nUse source evidence.\n"
+    for name in ("repair", "other"):
+        directory = workspace / "guidance" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_bytes(guidance)
+    lock(workspace, {"repair": {"source": "guidance", "sourceType": "local",
+                               "computedHash": content_hash({"SKILL.md": guidance}, 2)}})
+    [result] = await SkillsResolver(tmp_path / "scratch", git).restore(workspace, tmp_path / "prepared")
+    assert result["status"] == "ready" and result["name"] == "repair"
+    assert result["source_paths"]["SKILL.md"] == ["guidance/repair/SKILL.md"]
+
+
+async def test_cached_skill_names_are_migrated_from_verified_bytes_without_fetching(tmp_path, monkeypatch):
+    from stoopwatch.capabilities.hunch.workflow import Workflow
+
+    root = tmp_path / "job"
+    workspace = root / "workspace"
+    (workspace / "guidance").mkdir(parents=True)
+    (root / "skills").mkdir()
+    (workspace / "guidance/SKILL.md").write_bytes(GUIDANCE)
+    alias = "ｒｅｐａｉｒ"
+    installed = GUIDANCE.replace(b"name: repair", f"name: {json.dumps(alias, ensure_ascii=False)}".encode())
+    lock(workspace, {alias: {"source": "guidance", "sourceType": "local", "skillName": "repair",
+                             "computedHash": content_hash({"SKILL.md": installed}, 2)}})
+    workflow = object.__new__(Workflow)
+    stored = {}
+    [prepared], _ = await workflow._skills(root, 1, stored, workspace, git)
+    cache = stored["skills"]
+    cache.pop("catalog_version")
+    cache["rows"][0]["name"] = cache["rows"][0].pop("lock_name")
+    (workspace / "guidance/SKILL.md").unlink()
+
+    async def forbidden(*_):
+        raise AssertionError("Migration must use the verified snapshot, not the upstream")
+
+    monkeypatch.setattr(SkillsResolver, "restore", forbidden)
+    [migrated], changed = await workflow._skills(root, 1, stored, workspace, git)
+    assert not changed and migrated["name"] == "repair" and migrated["lock_name"] == alias
+    assert migrated["path"] == prepared["path"] and stored["skills"]["catalog_version"] == 1
+    assert (Path(migrated["path"]) / "SKILL.md").read_bytes() == installed

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .config import ModelProfile
+from .config import ModelOptions
 from .domain import StoopwatchError
 
 
@@ -17,7 +17,7 @@ class ModelCatalog:
         self.url, self.path, self.client = url, path, client
         self._catalog: dict[str, Any] | None = None
 
-    async def resolve(self, profile: ModelProfile) -> dict[str, Any]:
+    async def resolve(self, profile: ModelOptions) -> dict[str, Any]:
         record: dict[str, Any] = {}
         selected_provider = profile.catalog_provider
         model_id = profile.catalog_model or profile.model

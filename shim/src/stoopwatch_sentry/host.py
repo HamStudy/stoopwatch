@@ -19,9 +19,10 @@ class BackendUnavailable(APIException):
 
 class SentryHost:
     def __init__(self):
-        from sentry.api.authentication import ViewerContextAuthentication
+        from sentry.api.authentication import SessionNoAuthTokenAuthentication, ViewerContextAuthentication
         from sentry.api.base import cell_silo_endpoint
-        from sentry.api.bases.project import ProjectSettingPermission
+        from sentry.api.bases.organization import OrganizationEndpoint, OrganizationPermission
+        from sentry.api.bases.project import ProjectEndpoint, ProjectSettingPermission
         from sentry.issues.endpoints.bases.group import GroupEndpoint, GroupPermission
         from sentry.seer.endpoints.project_seer_repos import ProjectSeerRepoEndpoint, ProjectSeerReposEndpoint
 
@@ -32,40 +33,67 @@ class SentryHost:
         self.repository_list_endpoint = ProjectSeerReposEndpoint
         self.repository_item_endpoint = ProjectSeerRepoEndpoint
         self.project_settings_permission = ProjectSettingPermission
+        self.project_endpoint = ProjectEndpoint
+        self.organization_endpoint = OrganizationEndpoint
+        self.organization_permission = OrganizationPermission
+        self.session_authentication = SessionNoAuthTokenAuthentication
 
     def authorize_project(self, request, project):
+        self._authorize_actor(request, project.organization, project.organization_id, project.id)
+
+    def _authorize_actor(self, request, organization, organization_id, project_id=None):
         from sentry.auth.principal import acting_user_id
+        from sentry.viewer_context import ActorType, get_acting_user_id, viewer_context_from_header
 
         if not getattr(settings, "STOOPWATCH_ENABLED", False):
             raise NotFound("Stoopwatch is not enabled")
-        if project.organization.get_option("sentry:hide_ai_features"):
+        if organization.get_option("sentry:hide_ai_features"):
             raise PermissionDenied("AI features are disabled for this organization")
-        if acting_user_id(request.user) is None:
-            raise PermissionDenied("An initiating Sentry user is required")
-
-    def authorize(self, request, group):
-        from sentry.auth.principal import acting_user_id
-        from sentry.viewer_context import ActorType, viewer_context_from_header
-
-        if not getattr(settings, "STOOPWATCH_ENABLED", False):
-            raise NotFound("Stoopwatch is not enabled")
-        if group.organization.get_option("sentry:hide_ai_features"):
-            raise PermissionDenied("AI features are disabled for this organization")
-        if acting_user_id(request.user) is None:
+        user_id = acting_user_id(request.user)
+        if user_id is None:
             raise PermissionDenied("An initiating Sentry user is required")
         header = request.headers.get("X-Viewer-Context")
         if header:
             context = viewer_context_from_header(header)
             if context is None or context.actor.type == ActorType.SERVICE_ACCOUNT:
                 raise PermissionDenied("A signed human viewer context is required")
-            if context.organization_id != group.project.organization_id:
+            if get_acting_user_id(context) != user_id:
+                raise PermissionDenied("Viewer context actor does not match")
+            if context.organization_id != organization_id:
                 raise PermissionDenied("Viewer context organization does not match")
-            if context.project_id is not None and context.project_id != group.project_id:
+            if project_id is not None and context.project_id is not None and context.project_id != project_id:
                 raise PermissionDenied("Viewer context project does not match")
+
+    def authorize(self, request, group):
+        self._authorize_actor(request, group.organization, group.project.organization_id, group.project_id)
         if not request.access.has_any_project_scope(group.project, ["event:read", "event:write", "event:admin"]):
             raise PermissionDenied("The required project read scope is missing")
 
+    def can_edit_project(self, request, project):
+        return request.access.has_any_project_scope(project, ["project:write", "project:admin"])
+
+    def can_manage_profiles(self, request):
+        return any(request.access.has_scope(scope) for scope in ("org:write", "org:admin"))
+
+    def authorize_project_settings(self, request, project, *, write=False):
+        self.authorize_project(request, project)
+        scopes = ["project:write", "project:admin"] if write else ["project:read", "project:write", "project:admin"]
+        if not request.access.has_any_project_scope(project, scopes):
+            raise PermissionDenied("The required project settings scope is missing")
+
+    def authorize_organization_settings(self, request, organization, *, write=False):
+        self._authorize_actor(request, organization, organization.id)
+        scopes = ["org:write", "org:admin"] if write else ["org:read", "org:write", "org:admin"]
+        if not any(request.access.has_scope(scope) for scope in scopes):
+            raise PermissionDenied("The required organization settings scope is missing")
+
     def proxy(self, action, payload):
+        return self._proxy(f"/api/runs/{action}", action, payload)
+
+    def proxy_settings(self, action, payload):
+        return self._proxy(f"/api/settings/{action}", action, payload)
+
+    def _proxy(self, path, action, payload):
         from sentry.net.http import connection_from_url
         from sentry.seer.signed_seer_api import make_signed_seer_api_request
 
@@ -76,7 +104,7 @@ class SentryHost:
             raise BackendUnavailable("STOOPWATCH_URL must be a service origin")
         try:
             response = make_signed_seer_api_request(
-                connection_from_url(url), f"/api/runs/{action}", body=json_bytes(payload), retries=0,
+                connection_from_url(url), path, body=json_bytes(payload), retries=0,
                 timeout=getattr(settings, "STOOPWATCH_TIMEOUT", 30),
             )
             body = response.json()

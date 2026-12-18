@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from .activity import Activity
 from .capabilities.hunch.agent import AgentRequest, AgentRunner
 from .config import load_settings, resolve_secret
+from .configuration import SettingsCipher
 from .domain import Actor, Principal, Scope, StoopwatchError
 from .models import ModelCatalog
 from .server import Services, create_app
@@ -40,7 +41,7 @@ def parser() -> argparse.ArgumentParser:
 
 async def probe_model(settings, base, profile_name: str) -> dict:
     if profile_name not in settings.profiles:
-        raise StoopwatchError("configuration", "Unknown model profile")
+        raise StoopwatchError("configuration", "Unknown deployment model profile; probe-model uses deployment configuration")
     profile = settings.profiles[profile_name]
     facts = await ModelCatalog(settings.catalog_url, settings.catalog_file).resolve(profile)
     settings.work_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -68,6 +69,7 @@ async def operator(args, settings, base):
     if args.operation == "check-config":
         # Resolve every selected dependency without printing its value.
         resolve_secret(settings.database, base)
+        SettingsCipher(settings, base)
         for reference in [*settings.sentry.signing_secrets, settings.sentry.scm_rpc_secret,
                           settings.sentry.git_private_key]:
             resolve_secret(reference, base)
@@ -83,7 +85,6 @@ async def operator(args, settings, base):
             facts[name] = await catalog.resolve(profile)
         return {"status": "valid", "profiles": facts}
     scope = Scope(organization_id=args.organization, project_id=args.project, group_id=args.group)
-    settings.project(scope)
     service = Services(settings, base)
     try:
         await service.store.open()

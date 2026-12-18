@@ -36,6 +36,25 @@ class SentryBridge:
     async def authorize(self, scope: Scope, principal: Principal) -> None:
         await self.call(scope, principal, "authorize")
 
+    async def authorize_settings(self, principal: Principal, organization_id: int, *,
+                                 project_id: int | None = None, write: bool = False) -> None:
+        _ = principal.actor.user_id
+        if principal.organization_id != organization_id or (
+            project_id is not None and principal.project_id is not None and principal.project_id != project_id
+        ):
+            raise StoopwatchError("forbidden", "The requested settings scope does not match the caller")
+        expected = {"organization_id": organization_id}
+        if project_id is not None:
+            path = f"/api/0/projects/{organization_id}/{project_id}/stoopwatch/settings/bridge/"
+            expected["project_id"] = project_id
+        else:
+            path = f"/api/0/organizations/{organization_id}/stoopwatch/settings/bridge/"
+        body = encoded({"operation": "authorize", "write": write})
+        value = await self.request("POST", path, body, sign_headers(body, principal, self.secret))
+        if not isinstance(value, dict) or any(type(value.get(key)) is not int or value[key] != identifier
+                                              for key, identifier in expected.items()):
+            raise StoopwatchError("forbidden", "Sentry returned a different settings scope")
+
     async def repository(self, scope: Scope, principal: Principal, repository_id: int) -> dict[str, Any]:
         return await self.call(scope, principal, "repository", repository_id=repository_id)
 

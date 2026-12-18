@@ -123,13 +123,13 @@ async def test_sdk_reads_large_source_and_returns_structured_brief_without_edits
 async def test_every_hunch_stage_has_only_read_tools_and_no_default_request_cap(tmp_path, endpoint, stage):
     url, replies, requests = endpoint
     job = replace(request(tmp_path, url), stage=stage)
-    replies.extend((200, response(text=None, calls=[call("list_skills", {}, f"read-{i}")])) for i in range(51))
+    replies.extend((200, response(text=None, calls=[call("list_source", {}, f"read-{i}")])) for i in range(51))
     replies.append((200, finish()))
     result = await AgentRunner().run(job)
     assert result.usage["model_calls"] == 52
     assert result.usage["tool_calls"] == 51
     names = {tool["function"]["name"] for tool in requests[0]["tools"]}
-    assert names == {"read_source", "list_source", "read_skill", "list_skills", "submit_brief"}
+    assert names == {"read_source", "list_source", "submit_brief"}
 
 
 @pytest.mark.parametrize("finish_reason,kind", [("length", "model_truncated"), ("sensitive", "model_policy_refusal"),
@@ -164,7 +164,7 @@ async def test_http_failure_does_not_retry_and_keeps_provider_body_private(tmp_p
 async def test_lost_checkpoint_ack_prevents_tool_execution_and_replay(tmp_path, endpoint):
     url, replies, requests = endpoint
     job = request(tmp_path, url)
-    replies.append((200, response(text=None, calls=[call("list_skills", {})])))
+    replies.append((200, response(text=None, calls=[call("list_source", {})])))
 
     async def reject(data):
         if json.loads(data)["phase"] == "tools_inflight":
@@ -235,8 +235,8 @@ def test_base64_pages_keep_encoding_alignment_and_only_pad_at_eof(tmp_path, suff
         assert page["sha256"] == hashlib.sha256(raw).hexdigest()
 
 
-@pytest.mark.parametrize("tool_name", ["read_source", "read_skill"])
-def test_small_pages_do_not_allocate_memory_for_a_large_file(tmp_path, tool_name):
+@pytest.mark.parametrize("skill", [False, True])
+def test_small_pages_do_not_allocate_memory_for_a_large_file(tmp_path, skill):
     job = request(tmp_path, "http://unused")
     filename = job.workspace / "large.txt"
     chunk = b"a" * (1024 * 1024)
@@ -249,10 +249,10 @@ def test_small_pages_do_not_allocate_memory_for_a_large_file(tmp_path, tool_name
         hasher.update(b"tail")
     job = replace(job, skills=[{"name": "fixture", "path": str(job.workspace)}])
     sources = {}
-    read = {tool.__name__: tool for tool in _tools(job, sources)}[tool_name]
+    read = {tool.__name__: tool for tool in _tools(job, sources)}["read_source"]
     arguments = {"path": "large.txt", "offset": 32 * 1024 * 1024 - 2, "length": 4}
-    if tool_name == "read_skill":
-        arguments["name"] = "fixture"
+    if skill:
+        arguments["path"] = "skill:project/fixture/large.txt"
     tracemalloc.start()
     try:
         page = read(**arguments)
@@ -264,21 +264,6 @@ def test_small_pages_do_not_allocate_memory_for_a_large_file(tmp_path, tool_name
     assert peak < 4 * 1024 * 1024, f"A four-character page allocated {peak} bytes"
     assert sources[page["source_id"]]["sha256"] == hasher.hexdigest()
 
-
-def test_skill_pages_preserve_text_newline_semantics_across_chunk_boundaries(tmp_path):
-    job = request(tmp_path, "http://unused")
-    raw = b"a" * 65535 + b"\r\n" + "🧭\ré\r\nend".encode()
-    (job.workspace / "SKILL.md").write_bytes(raw)
-    normalized = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
-    job = replace(job, skills=[{"name": "file", "path": str(job.workspace)},
-                              {"name": "inline", "content": normalized}])
-    sources = {}
-    read = {tool.__name__: tool for tool in _tools(job, sources)}["read_skill"]
-    for name in ("file", "inline"):
-        page = read(name, offset=65534, length=6)
-        assert page["content"] == normalized[65534:65540]
-        assert page["total"] == len(normalized) and page["next_offset"] == 65540
-        assert sources[page["source_id"]]["sha256"] == hashlib.sha256(normalized.encode()).hexdigest()
 
 
 def test_paged_read_failures_do_not_register_unread_source_evidence(tmp_path):
@@ -293,10 +278,10 @@ def test_paged_read_failures_do_not_register_unread_source_evidence(tmp_path):
         with pytest.raises(ToolFailed):
             tools["read_source"](path, length=1)
         with pytest.raises(ToolFailed):
-            tools["read_skill"]("fixture", path=path, length=1)
+            tools["read_source"]("skill:project/fixture/" + path, length=1)
     for name, arguments in (("read_source", {"path": "bad.txt", "encoding": "invalid"}),
                             ("read_source", {"path": "bad.txt", "offset": -1}),
-                            ("read_skill", {"name": "fixture", "length": -1}),
+                            ("read_source", {"path": "skill:project/fixture/bad.txt", "length": -1}),
                             ("list_source", {"length": -1})):
         with pytest.raises(ToolFailed):
             tools[name](**arguments)
@@ -436,7 +421,7 @@ async def test_anthropic_compatible_endpoint_executes_reads_and_structured_outpu
     common = {"id": "msg_fixture", "type": "message", "role": "assistant", "model": "fixture-tool-model",
               "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 20}}
     replies.extend([(200, {**common, "stop_reason": "tool_use", "content": [{"type": "tool_use",
-        "id": "tool_anthropic", "name": "list_skills", "input": {}}]}),
+        "id": "tool_anthropic", "name": "list_source", "input": {}}]}),
         (200, {**common, "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "brief",
             "name": "submit_brief", "input": report("Anthropic complete.")}]})])
     result = await AgentRunner().run(job)
@@ -453,7 +438,7 @@ async def test_openai_responses_endpoint_executes_reads_and_structured_output(tm
               "parallel_tool_calls": True, "temperature": 1, "tool_choice": "auto", "top_p": 1,
               "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}
     replies.extend([(200, {**common, "output": [{"type": "function_call", "id": "fc_fixture", "call_id": "tool_fixture",
-        "name": "list_skills", "arguments": "{}", "status": "completed"}]}),
+        "name": "list_source", "arguments": "{}", "status": "completed"}]}),
         (200, {**common, "output": [{"type": "function_call", "id": "fc_brief", "call_id": "brief",
             "name": "submit_brief", "arguments": json.dumps(report("Responses complete.")), "status": "completed"}]})])
     result = await AgentRunner().run(job)
@@ -470,19 +455,18 @@ async def test_read_policy_refusal_returns_to_model_instead_of_crashing(tmp_path
     assert result.usage["tool_calls"] == 1 and len(requests) == 2
 
 
-def test_source_and_skill_windows_have_explicit_continuations_without_default_caps(tmp_path):
-    job = request(tmp_path, "http://unused", skills=[{"name": "guide", "content": "abcdefghij"}])
+def test_source_windows_have_explicit_continuations_without_default_caps(tmp_path):
+    job = request(tmp_path, "http://unused")
     for index in range(7):
         (job.workspace / f"{index}.txt").write_text("abcdefghij")
     tools = {tool.__name__: tool for tool in _tools(job)}
     listing = tools["list_source"](offset=2, length=3)
     assert len(listing["entries"]) == 3 and listing["total"] == 7 and listing["next_offset"] == 5
     assert len(tools["list_source"]()["entries"]) == 7
-    for result in (tools["read_source"]("0.txt", offset=3, length=4),
-                   tools["read_skill"]("guide", offset=3, length=4)):
-        assert result["content"] == "defg" and result["total"] == 10 and result["next_offset"] == 7
-        assert result["source_id"]
-    assert tools["read_skill"]("guide")["content"] == "abcdefghij"
+    result = tools["read_source"]("0.txt", offset=3, length=4)
+    assert result["content"] == "defg" and result["total"] == 10 and result["next_offset"] == 7
+    assert result["source_id"]
+    assert tools["read_source"]("0.txt")["content"] == "abcdefghij"
 
 
 async def test_compatible_wire_profile_can_select_max_tokens(tmp_path, endpoint):
@@ -506,7 +490,7 @@ async def test_fabricated_source_reference_fails_without_publishing_a_brief(tmp_
 async def test_probe_still_uses_plain_text_output(tmp_path, endpoint):
     url, replies, requests = endpoint
     job = replace(request(tmp_path, url), stage="probe")
-    replies.extend([(200, response(text=None, calls=[call("list_skills", {})])),
+    replies.extend([(200, response(text=None, calls=[call("list_source", {})])),
                    (200, response(text="Tools work."))])
     result = await AgentRunner().run(job)
     assert result.report is None and result.summary == "Tools work."
@@ -537,3 +521,158 @@ async def test_persistent_invalid_citations_fail_at_configured_repair_budget(tmp
     assert failure.value.kind == "invalid_report"
     assert len(requests) == 2
     assert json.loads((job.state_dir / "agent.json").read_text())["phase"] == "failed"
+
+
+def installed_skill(tmp_path, namespace, name="repair", body="Project guidance.", metadata=""):
+    path = tmp_path / "skills" / namespace / name
+    path.mkdir(parents=True)
+    (path / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Guidance for {namespace}\n{metadata}---\n{body}\n")
+    return {"namespace": namespace, "name": name, "path": str(path), "status": "ready"}
+
+
+async def test_official_skills_keep_repository_catalogs_separate_and_record_only_loaded_evidence(tmp_path, endpoint):
+    url, replies, requests = endpoint
+    first = installed_skill(tmp_path, "repo_1", body="FIRST PROJECT GUIDANCE")
+    second = installed_skill(tmp_path, "repo_2", body="SECOND PROJECT GUIDANCE")
+    disabled = installed_skill(tmp_path, "repo_1", "manual-only", metadata="disable-model-invocation: true\n")
+    reference = Path(first["path"]) / "reference.txt"
+    reference.write_text("x" * 50000 + "CONTINUED RESOURCE")
+    job = request(tmp_path, url, skills=[first, second, disabled])
+    replies.extend([
+        (200, response(text=None, calls=[call("repo_1_list_skills", {}, "one"),
+                                        call("repo_2_list_skills", {}, "two")])),
+        (200, response(text=None, calls=[call("repo_1_load_skill", {"name": "repair"}, "load-one"),
+                                        call("repo_2_load_skill", {"name": "repair"}, "load-two"),
+                                        call("repo_1_read_skill_file", {"skill": "repair", "path": "reference.txt",
+                                                                       "offset": 50000}, "resource")])),
+        (200, finish(source="skill:repo_2/repair/SKILL.md")),
+    ])
+    result = await AgentRunner().run(job)
+    names = {tool["function"]["name"] for tool in requests[0]["tools"]}
+    assert names == {"list_source", "read_source", "submit_brief",
+                     "repo_1_list_skills", "repo_1_load_skill", "repo_1_read_skill_file",
+                     "repo_2_list_skills", "repo_2_load_skill", "repo_2_read_skill_file"}
+    # Third-party descriptions and bodies arrive as tool outputs, never as
+    # operator-authored instructions in the first model request.
+    assert "FIRST PROJECT GUIDANCE" not in json.dumps(requests[0])
+    assert "Guidance for repo_1" not in json.dumps(requests[0])
+    returned = {message["tool_call_id"]: message["content"]
+                for message in requests[2]["messages"] if message["role"] == "tool"}
+    assert json.loads(returned["one"])["skills"] == {"repair": "Guidance for repo_1"}
+    assert "FIRST PROJECT GUIDANCE" in returned["load-one"]
+    assert "SECOND PROJECT GUIDANCE" in returned["load-two"]
+    assert returned["resource"] == "CONTINUED RESOURCE"
+    assert set(result.provenance["sources"]) == {
+        "skill:repo_1/repair/SKILL.md", "skill:repo_2/repair/SKILL.md", "skill:repo_1/repair/reference.txt"}
+    assert result.provenance["sources"]["skill:repo_1/repair/reference.txt"]["sha256"] == hashlib.sha256(reference.read_bytes()).hexdigest()
+    assert not (job.workspace / "SKILL.md").exists()
+
+
+async def test_official_skill_resource_limit_can_continue_through_uncapped_source_reader(tmp_path, endpoint):
+    url, replies, requests = endpoint
+    skill = installed_skill(tmp_path, "repo_1")
+    path = Path(skill["path"]) / "large.txt"
+    with path.open("wb") as target:
+        target.truncate(11 * 1024 * 1024)
+        target.seek(11 * 1024 * 1024 - 4)
+        target.write(b"tail")
+    job = request(tmp_path, url, skills=[skill])
+    source_id = "skill:repo_1/repair/large.txt"
+    replies.extend([
+        (200, response(text=None, calls=[call("repo_1_read_skill_file", {"skill": "repair", "path": "large.txt"})])),
+        (200, response(text=None, calls=[call("read_source", {"path": source_id, "offset": 11 * 1024 * 1024 - 4,
+                                                             "length": 4})])),
+        (200, finish(source=source_id)),
+    ])
+    result = await AgentRunner().run(job)
+    assert "over the" in requests[1]["messages"][-1]["content"]
+    assert json.loads(requests[2]["messages"][-1]["content"])["content"] == "tail"
+    assert set(result.provenance["sources"]) == {source_id}
+
+
+@pytest.mark.parametrize("path", ["../outside.txt", "escape.txt", "/etc/hosts"])
+async def test_official_skills_refuse_resource_escape_without_recording_evidence(tmp_path, endpoint, path):
+    url, replies, _ = endpoint
+    skill = installed_skill(tmp_path, "repo_1")
+    (Path(skill["path"]).parent / "outside.txt").write_text("not authorized")
+    (Path(skill["path"]) / "escape.txt").symlink_to("../outside.txt")
+    job = request(tmp_path, url, skills=[skill])
+    replies.extend([(200, response(text=None, calls=[call("repo_1_read_skill_file", {"skill": "repair", "path": path})])),
+                    (200, finish())])
+    result = await AgentRunner().run(job)
+    assert result.usage["model_calls"] == 2 and not result.provenance["sources"]
+    from pydantic_ai.exceptions import ToolFailed
+    read = {tool.__name__: tool for tool in _tools(job)}["read_source"]
+    with pytest.raises(ToolFailed):
+        read(f"skill:repo_1/repair/{path}")
+
+
+async def test_discovered_but_unread_skill_cannot_be_cited(tmp_path, endpoint):
+    url, replies, _ = endpoint
+    job = request(tmp_path, url, skills=[installed_skill(tmp_path, "repo_1")])
+    replies.extend([(200, response(text=None, calls=[call("repo_1_list_skills", {})])),
+                    (200, finish(source="skill:repo_1/repair/SKILL.md"))])
+    with pytest.raises(StoopwatchError) as failure:
+        await AgentRunner().run(job)
+    assert failure.value.kind == "invalid_report"
+
+
+async def test_official_binary_skill_read_can_recover_using_source_base64(tmp_path, endpoint):
+    url, replies, requests = endpoint
+    skill = installed_skill(tmp_path, "repo_1")
+    content = b"\xff\x80"
+    (Path(skill["path"]) / "asset.bin").write_bytes(content)
+    source_id = "skill:repo_1/repair/asset.bin"
+    job = request(tmp_path, url, skills=[skill])
+    replies.extend([
+        (200, response(text=None, calls=[call("repo_1_read_skill_file", {"skill": "repair", "path": "asset.bin"})])),
+        (200, response(text=None, calls=[call("read_source", {"path": source_id, "encoding": "base64"})])),
+        (200, finish(source=source_id)),
+    ])
+    result = await AgentRunner().run(job)
+    assert result.usage["model_calls"] == 3 and result.usage["tool_calls"] == 2
+    assert "not a UTF-8 text file" in requests[1]["messages"][-1]["content"]
+    assert json.loads(requests[2]["messages"][-1]["content"])["content"] == base64.b64encode(content).decode()
+    assert result.provenance["sources"][source_id]["sha256"] == hashlib.sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("arguments", [{"path": "missing.txt"}, {"path": "SKILL.md", "offset": 100000}])
+async def test_official_skill_read_refusal_reaches_model_without_consuming_retry_budget(tmp_path, endpoint, arguments):
+    url, replies, requests = endpoint
+    job = request(tmp_path, url, skills=[installed_skill(tmp_path, "repo_1")])
+    replies.extend([
+        (200, response(text=None, calls=[call("repo_1_read_skill_file", {"skill": "repair", **arguments})])),
+        (200, finish()),
+    ])
+    result = await AgentRunner().run(job)
+    assert result.usage["model_calls"] == 2 and not result.provenance["sources"]
+    assert "error" in json.loads(requests[1]["messages"][-1]["content"])
+
+
+async def test_normalized_skill_alias_uses_canonical_tool_and_citation_name(tmp_path, endpoint):
+    from stoopwatch.skills import SkillsResolver, content_hash
+
+    url, replies, _ = endpoint
+    job = request(tmp_path, url)
+    (job.workspace / "guidance").mkdir()
+    original = b"---\nname: repair\ndescription: Guidance\n---\nUse the evidence.\n"
+    (job.workspace / "guidance/SKILL.md").write_bytes(original)
+    alias = "ｒｅｐａｉｒ"
+    installed = original.replace(b"name: repair", f"name: {json.dumps(alias, ensure_ascii=False)}".encode())
+    (job.workspace / "skills-lock.json").write_text(json.dumps({"version": 2, "skills": {
+        alias: {"source": "guidance", "sourceType": "local", "skillName": "repair",
+                "computedHash": content_hash({"SKILL.md": installed}, 2)},
+        "repair": {"source": "guidance", "sourceType": "local", "computedHash": content_hash({"SKILL.md": original}, 2)},
+    }}))
+    skills = await SkillsResolver(tmp_path / "scratch", None).restore(job.workspace, tmp_path / "prepared")
+    assert [row["status"] for row in skills] == ["ready", "error"]
+    job = replace(job, skills=skills)
+    source_id = "skill:project/repair/SKILL.md"
+    replies.extend([
+        (200, response(text=None, calls=[call("project_load_skill", {"name": "repair"})])),
+        (200, finish(source=source_id)),
+    ])
+    result = await AgentRunner().run(job)
+    assert result.report.evidence[0].source == source_id
+    assert result.provenance["sources"][source_id]["sha256"] == hashlib.sha256(installed).hexdigest()

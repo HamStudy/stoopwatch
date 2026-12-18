@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stoopwatch · Settings · @@PROJECT@@</title><link rel="stylesheet" href="/stoopwatch/assets/page.css"></head>
+<body><main id="settings-app" data-api="@@API@@" data-profiles="@@PROFILES@@" data-csrf="@@CSRF@@">
+<header><p>Stoopwatch · @@ORGANIZATION@@</p><h1>Hunch settings for @@PROJECT@@</h1></header>
+<p>Configure investigations and Markdown briefs for this project. Skills referenced by a repository's <code>skills-lock.json</code> are installed for its investigation and made available through PydanticAI's skills support.</p>
+<p id="status" role="status">Loading settings…</p><div id="error" role="alert" hidden></div>
+<button id="reload" type="button">Reload saved settings</button>
+<section aria-labelledby="project-heading"><h2 id="project-heading">Project configuration</h2>
+<p id="project-permission"></p>
+<form id="project-form"><fieldset id="project-fields" disabled>
+<label class="check"><input id="enabled" type="checkbox"> Enable Hunch for this project</label>
+<label for="profile">Default model profile</label><select id="profile"></select>
+<div class="columns"><div><label for="investigate-profile">Investigation override</label><select id="investigate-profile"></select></div>
+<div><label for="refine-profile">Refinement override</label><select id="refine-profile"></select></div></div>
+<label for="instructions">Project instructions</label><textarea id="instructions" rows="5" placeholder="Project conventions, investigation priorities, and guidance for the brief"></textarea>
+<fieldset><legend>Available MCP servers</legend><div id="mcp-servers"></div><p>MCP servers and tool permissions are defined by the deployment.</p></fieldset>
+<label class="check"><input id="use-linked" type="checkbox"> Include repositories linked in Sentry's Seer project settings</label>
+<details><summary>Repository policy overrides</summary><p>Optional repository IDs, branches and suggested verification commands. Hunch includes commands in its brief; it does not execute them. IDs must refer to repositories linked to this project.</p>
+<label for="repository-policies">Repository policies (JSON array)</label><textarea id="repository-policies" rows="5" spellcheck="false" placeholder='[{"repository_id": 42, "branch": "main", "verification_commands": ["pytest"]}]'></textarea></details>
+<button id="save-project" type="submit">Save project settings</button>
+</fieldset></form></section>
+<section aria-labelledby="models-heading"><h2 id="models-heading">Organization model profiles</h2>
+<p>Profiles are shared by projects in this organization. Deployment profiles are read-only here. An organization administrator can create and update organization profiles.</p>
+<p id="profile-permission"></p><p id="encryption-status" role="status"></p>
+<label for="profile-editor-select">Profile to view or edit</label><select id="profile-editor-select" disabled></select>
+<form id="model-form"><fieldset id="model-fields" disabled>
+<label for="model-name">Profile name</label><input id="model-name" required pattern="[A-Za-z][A-Za-z0-9_-]*" autocomplete="off" placeholder="team-investigator">
+<p id="model-source"></p>
+<div class="columns"><div><label for="provider">Provider compatibility</label><select id="provider"><option value="openai">OpenAI-compatible</option><option value="anthropic">Anthropic-compatible</option></select></div>
+<div><label for="api-mode">OpenAI API mode</label><select id="api-mode"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></div></div>
+<label for="model">Model ID</label><input id="model" required autocomplete="off">
+<label for="base-url">API endpoint</label><input id="base-url" required type="url" autocomplete="off" placeholder="https://api.example.com/v1">
+<label for="api-key">API key</label><input id="api-key" type="password" autocomplete="new-password">
+<p id="credential-status"></p>
+<details><summary>Model capabilities and execution settings</summary>
+<p>Hunch detects model capacities from the model catalog. Set catalog identifiers for compatible endpoints, or explicit capacities when the model is not listed.</p>
+<div class="columns"><div><label for="catalog-provider">Catalog provider (optional)</label><input id="catalog-provider" autocomplete="off"></div>
+<div><label for="catalog-model">Catalog model (optional)</label><input id="catalog-model" autocomplete="off"></div></div>
+<div class="columns"><div><label for="context-window">Context capacity (tokens)</label><input id="context-window" type="number" min="1" step="1"></div>
+<div><label for="output-limit">Model output capacity (tokens)</label><input id="output-limit" type="number" min="1" step="1"></div></div>
+<div class="columns"><div><label for="max-output-tokens">Per-response output limit (optional)</label><input id="max-output-tokens" type="number" min="1" step="1"></div>
+<div><label for="max-iterations">Model call limit (optional)</label><input id="max-iterations" type="number" min="1" step="1"></div></div>
+<div class="columns"><div><label for="timeout-seconds">Request timeout (seconds, optional)</label><input id="timeout-seconds" type="number" min="0.001" step="any"></div>
+<div><label for="output-validation-retries">Output validation retries</label><input id="output-validation-retries" type="number" min="0" step="1" value="2"></div></div>
+<label for="model-settings">PydanticAI model settings (JSON object)</label><textarea id="model-settings" rows="4" spellcheck="false">{}</textarea>
+<label for="sdk-profile">PydanticAI model profile overrides (JSON object)</label><textarea id="sdk-profile" rows="4" spellcheck="false">{}</textarea>
+<p>These fields are not secret storage. Put the provider credential only in the API key field.</p>
+</details>
+<nav><button id="save-model" type="submit">Save model profile</button><button id="delete-model" type="button" disabled>Delete profile</button></nav>
+</fieldset></form></section>
+</main><script src="/stoopwatch/assets/settings.js" defer></script></body></html>

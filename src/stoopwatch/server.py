@@ -15,6 +15,7 @@ from .capabilities import Capabilities
 from .capabilities.hunch import DEFINITION
 from .capabilities.hunch.workflow import Workflow
 from .config import Settings, resolve_secret
+from .configuration import REQUESTS, Configuration
 from .domain import Scope, StageRequest, StoopwatchError, StrictModel
 from .scm import GitSigner
 from .sentry import SentryBridge
@@ -44,15 +45,16 @@ class Services:
                                        follow_redirects=False, trust_env=False)
         self.store = Store(secret(settings.database), {DEFINITION.name: DEFINITION},
                            worker_concurrency=settings.worker_concurrency)
+        self.configuration = Configuration(settings, self.store, secret_base=secret_base)
         self.bridge = SentryBridge(settings.sentry.base_url, self.secrets[0],
                                    secret(settings.sentry.scm_rpc_secret), self.client, self.activity)
         self.signer = GitSigner(secret(settings.sentry.git_private_key))
         self.workflow = Capabilities({DEFINITION.name: Workflow(settings, self.store, self.bridge, self.signer,
-                                                                self.activity, secret_base=secret_base)})
+            self.activity, secret_base=secret_base, configuration=self.configuration)})
         self.worker = Worker(settings, self.store, self.workflow, self.activity)
 
     async def read_run(self, scope, principal, run_id):
-        self.settings.project(scope)
+        await self.configuration.project(scope)
         principal.assert_scope(scope)
         await self.bridge.authorize(scope, principal)
         run = await self.store.read(scope, run_id)
@@ -87,6 +89,40 @@ def create_app(settings: Settings, secret_base=None, *, services=None) -> FastAP
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    def failure(service, error):
+        if isinstance(error, ValidationError):
+            return JSONResponse({"error": "invalid_request", "message": "Invalid request fields"}, status_code=400)
+        if isinstance(error, StoopwatchError):
+            status = {"unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409,
+                      "invalid_request": 400, "repository_changed": 409, "sentry_unavailable": 502,
+                      "settings_encryption_unavailable": 503}.get(error.kind, 500)
+            if status >= 500 and error.kind != "settings_encryption_unavailable":
+                service.activity.failure("request_failed", error)
+            return JSONResponse({"error": error.kind, "message": error.safe_message}, status_code=status)
+        service.activity.failure("request_failed", error)
+        return JSONResponse({"error": "internal_error", "message": "Unexpected service error"}, status_code=500)
+
+    @app.post("/api/settings/{action}")
+    async def configuration(action: str, request: Request):
+        service = request.app.state.services
+        try:
+            contract = REQUESTS.get(action)
+            if contract is None:
+                raise StoopwatchError("not_found", "Unknown settings operation")
+            body = await request.body()
+            principal = verify_headers(body, request.headers, service.secrets)
+            payload = contract.model_validate_json(body)
+            result = await service.configuration.handle(action, payload, principal, service.bridge)
+            if action in {"project_save", "profile_save", "profile_delete"}:
+                revision = (result["revision"] if action == "project_save" else result["profile"]["revision"]
+                            if action == "profile_save" else payload.expected_revision)
+                service.activity.emit("settings_" + action, organization_id=payload.organization_id,
+                    actor_user_id=principal.actor.user_id, settings_revision=revision,
+                    **({"project_id": payload.project_id} if action == "project_save" else {"profile": payload.name}))
+            return result
+        except Exception as error:
+            return failure(service, error)
+
     @app.get("/health/live")
     async def live():
         return {"status": "ok"}
@@ -111,7 +147,10 @@ def create_app(settings: Settings, secret_base=None, *, services=None) -> FastAP
             contract = StateRequest if action in {"state", "brief"} else CancelRequest if action == "cancel" else StageRequest
             payload = contract.model_validate_json(body)
             principal.assert_scope(payload.scope)
-            settings.project(payload.scope)
+            # Disabling Hunch must not strand an already-running model/MCP
+            # request. Cancellation still requires current Sentry access below.
+            if action != "cancel":
+                await service.configuration.project(payload.scope)
             if action in {"state", "brief"}:
                 run = await service.read_run(payload.scope, principal, payload.run_id)
                 return service.workflow.export(run) if action == "brief" else {"run": run}
@@ -127,16 +166,7 @@ def create_app(settings: Settings, secret_base=None, *, services=None) -> FastAP
                                                  request_id=payload.request_id)
             service.activity.emit("cancel_requested", **payload.scope.model_dump(), run_id=payload.run_id)
             return receipt
-        except ValidationError:
-            return JSONResponse({"error": "invalid_request", "message": "Invalid request fields"}, status_code=400)
-        except StoopwatchError as error:
-            status = {"unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409,
-                      "invalid_request": 400, "repository_changed": 409, "sentry_unavailable": 502}.get(error.kind, 500)
-            if status >= 500:
-                service.activity.failure("request_failed", error)
-            return JSONResponse({"error": error.kind, "message": error.safe_message}, status_code=status)
         except Exception as error:
-            service.activity.failure("request_failed", error)
-            return JSONResponse({"error": "internal_error", "message": "Unexpected service error"}, status_code=500)
+            return failure(service, error)
 
     return app

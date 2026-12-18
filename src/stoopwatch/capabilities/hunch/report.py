@@ -12,7 +12,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 class Evidence(StrictModel):
     id: str = Field(pattern=r"^E[1-9][0-9]*$")
-    source: Text = Field(description="An observed read_source/read_skill source_id, or mcp:<tool name>.")
+    source: Text = Field(description="An observed read_source source_id, skill:<namespace>/<name>/<path> from an official skill read, or mcp:<tool name>.")
     observation: Text = Field(description="Relevant public finding from this source; omit secrets and personal data.")
 
 

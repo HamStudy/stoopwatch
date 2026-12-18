@@ -12,7 +12,8 @@ from .domain import Job, StoopwatchError
 FIELDS = frozenset({"organization_id", "project_id", "group_id", "run_id", "command_id", "capability", "stage",
     "duration_ms", "model_calls", "tool_calls", "input_tokens", "output_tokens", "total_tokens",
     "error_kind", "reason", "http_status", "finish_reason", "repository_id", "url", "profile",
-    "count", "worker", "exception_type", "context_window", "output_limit", "max_output_tokens"})
+    "count", "worker", "exception_type", "context_window", "output_limit", "max_output_tokens",
+    "actor_user_id", "settings_revision"})
 
 
 def scope_fields(job: Job) -> dict[str, Any]:

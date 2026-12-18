@@ -63,6 +63,39 @@ Sentry's integration; it does not create another GitLab/GitHub credential store.
 The backend's project configuration separately controls enabled repositories,
 model profiles and read-only MCP tools.
 
+## Project and model settings
+
+Choose **Hunch settings** from any issue page, or open
+`/stoopwatch/<organization-id-or-slug>/projects/<project-id-or-slug>/settings/`
+directly. An existing issue investigation is not required. The page supports:
+
+- Enabling Hunch, choosing a default model and investigation/refinement overrides,
+  project instructions and deployment-defined MCP servers.
+- Selecting linked repositories, with optional per-repository branch and proposed
+  verification-command overrides. Repository links remain native Sentry settings.
+- Creating, editing and deleting organization model profiles: compatible provider,
+  model, endpoint, API mode, catalog identifiers or explicit model capacities,
+  per-response output/model-call limits, timeout and advanced PydanticAI settings.
+
+Native project settings write/admin access controls project changes. Organization
+write/admin access separately controls profile changes; project administrators do
+not automatically gain permission to manage organization credentials. Other
+authorized project readers see read-only controls. Deployment profiles are always
+read-only in this page and cannot be shadowed by organization profile names.
+Model chains and automatic endpoint probes are not exposed.
+
+API keys are write-only: the page shows whether a key exists, never its value or
+secret reference. Leave an existing key blank to retain it. New keys are encrypted
+by the backend using `STOOPWATCH_SETTINGS_ENCRYPTION_KEY`; that key belongs only in
+the backend deployment, not in Sentry. Without it, the page explains that API-key
+writes are unavailable. Project selection of deployment profiles still works.
+The backend stores settings in PostgreSQL; the shim adds no Sentry migrations.
+
+Writes use revision checks. A conflict retains the unsaved form and asks you to
+reload saved settings instead of overwriting another administrator's changes.
+New stages use the latest saved settings; an already running stage keeps its
+selected model. Saving a model profile preserves unsaved project-form edits.
+
 ## Routes and credential boundary
 
 All issue API routes start with
@@ -90,6 +123,21 @@ All issue API routes start with
 Repository settings use `/api/0/projects/<org>/<project>/stoopwatch/repositories/`
 (GET list, POST add) and its `<repository-id>/` child (DELETE unlink). They do
 not expose native bulk replacement or delete the underlying organization repo.
+
+Project configuration uses
+`/api/0/projects/<org>/<project>/stoopwatch/settings/` (GET read, POST save).
+Organization profiles use
+`/api/0/organizations/<org>/stoopwatch/model-profiles/` (GET list, POST save,
+DELETE delete). Browser settings routes require native session authentication,
+and all mutations require the native CSRF token. Caller-supplied scope and
+permission flags are refused; IDs come from the native authorized objects.
+
+The backend rechecks current privileges through service-only `settings/bridge/`
+routes under the project and organization prefixes. Both require a signed human
+viewer context plus exact-body HMAC, match the actor/organization/project, and
+accept only `{ "operation": "authorize", "write": true|false }`. The signed
+context establishes identity; native Sentry access decides current permission,
+including organization opt-out, on every request.
 
 Registered root Git and SCM API requests continue through the unmodified Sentry
 SCM endpoints. The Python backend must call the scoped bridge before each such
@@ -122,3 +170,12 @@ configuration. No production deployment is performed by these tests.
 behavior using a minimal DOM test fixture. It covers unfinished refinements,
 safe text display, failed-stage retry, run ownership and server-owned downloads.
 Node is a development-test tool only; the deployed service and shim do not need it.
+
+`test_shim_settings.py` covers actual Django settings routes, session CSRF,
+separate organization/project privileges, signed read/write authorization
+callbacks, immutable route scope, conflicts and safe errors. Host-policy tests
+exercise the production access checks with explicit native identity boundaries.
+`node --test tests/test_settings_page.mjs` covers profile/project selection,
+write-only key retention, missing encryption configuration, safe rendering,
+permission states and preservation of unsaved edits. These checks do not replace
+the installed-Sentry acceptance check described above.

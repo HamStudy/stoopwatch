@@ -17,18 +17,20 @@ def module(monkeypatch, name, **attributes):
 
 @pytest.fixture
 def policy(monkeypatch):
-    state = SimpleNamespace(actor_id=7, opted_out=False, coding=True, scope=True)
-    context = SimpleNamespace(actor=SimpleNamespace(type="user"), organization_id=11, project_id=4)
+    state = SimpleNamespace(actor_id=7, opted_out=False, coding=True, scope=True, org_write=True)
+    context = SimpleNamespace(actor=SimpleNamespace(type="user", user_id=7), organization_id=11, project_id=4)
     module(monkeypatch, "sentry.auth.principal", acting_user_id=lambda user: state.actor_id)
     module(monkeypatch, "sentry.viewer_context", ActorType=SimpleNamespace(SERVICE_ACCOUNT="service_account"),
-           viewer_context_from_header=lambda header: context if header == "valid" else None)
-    organization = SimpleNamespace(get_option=lambda key, default=None: {
+           viewer_context_from_header=lambda header: context if header == "valid" else None,
+           get_acting_user_id=lambda value: getattr(value.actor, "user_id", None) if value else None)
+    organization = SimpleNamespace(id=11, get_option=lambda key, default=None: {
         "sentry:hide_ai_features": state.opted_out, "sentry:enable_seer_coding": state.coding,
     }.get(key, default))
-    group = SimpleNamespace(project=SimpleNamespace(organization_id=11, organization=organization),
+    group = SimpleNamespace(project=SimpleNamespace(id=4, organization_id=11, organization=organization),
                             project_id=4, organization=organization)
     request = SimpleNamespace(user=object(), headers={"X-Viewer-Context": "valid"},
-                              access=SimpleNamespace(has_any_project_scope=lambda project, scopes: state.scope))
+                              access=SimpleNamespace(has_any_project_scope=lambda project, scopes: state.scope,
+                                                     has_scope=lambda scope: scope == "org:read" or state.org_write))
     return SentryHost.__new__(SentryHost), state, context, request, group
 
 
@@ -66,6 +68,47 @@ def test_hunch_uses_current_event_read_access_without_coding_opt_in(policy):
         state.scope = False
         with pytest.raises(PermissionDenied, match="read scope"):
             host.authorize(request, group)
+
+
+def test_settings_use_distinct_native_write_scopes_and_bound_actor(policy):
+    host, state, context, request, group = policy
+    seen = []
+    request.access.has_any_project_scope = lambda project, scopes: seen.append(scopes) or state.scope
+    with override_settings(STOOPWATCH_ENABLED=True):
+        host.authorize_project_settings(request, group.project, write=True)
+        assert seen[-1] == ["project:write", "project:admin"]
+        host.authorize_organization_settings(request, group.organization, write=True)
+        state.org_write = False
+        host.authorize_project_settings(request, group.project, write=True)
+        host.authorize_organization_settings(request, group.organization, write=False)
+        with pytest.raises(PermissionDenied, match="organization settings scope"):
+            host.authorize_organization_settings(request, group.organization, write=True)
+        context.actor.user_id = 99
+        with pytest.raises(PermissionDenied, match="actor does not match"):
+            host.authorize_project_settings(request, group.project)
+        with pytest.raises(PermissionDenied, match="actor does not match"):
+            host.authorize_organization_settings(request, group.organization)
+
+
+@pytest.mark.parametrize("target", ["organization", "project"])
+def test_settings_recheck_organization_binding_optout_and_feature_enabled(policy, target):
+    host, state, context, request, group = policy
+    def check():
+        if target == "organization":
+            host.authorize_organization_settings(request, group.organization)
+        else:
+            host.authorize_project_settings(request, group.project)
+    with override_settings(STOOPWATCH_ENABLED=True):
+        check()
+        context.organization_id = 99
+        with pytest.raises(PermissionDenied, match="organization does not match"):
+            check()
+        context.organization_id = 11
+        state.opted_out = True
+        with pytest.raises(PermissionDenied, match="AI features are disabled"):
+            check()
+    with override_settings(STOOPWATCH_ENABLED=False), pytest.raises(NotFound):
+        check()
 
 
 def test_issue_bridge_converts_native_pydantic_response_before_json_render(monkeypatch):

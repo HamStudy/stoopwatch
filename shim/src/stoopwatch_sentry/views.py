@@ -18,21 +18,38 @@ logger = logging.getLogger("stoopwatch.shim")
 API_PREFIX = r"api/0/organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/stoopwatch/"
 
 
+class SafeErrors:
+    def handle_exception(self, exc):
+        if isinstance(exc, APIException):
+            return super().handle_exception(exc)
+        logger.error("shim_operation_failed error_kind=%s", type(exc).__name__,
+                     extra={"error_kind": type(exc).__name__})
+        return private_response({"error": "operation_failed", "message": "The operation failed; inspect service logs"}, 500)
+
+
+def private_response(body, status=200):
+    response = Response(browser_value(body), status=status)
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
+def render_page(request, asset, values):
+    page = files("stoopwatch_sentry").joinpath(asset).read_text()
+    for key, value in {"@@CSRF@@": get_token(request._request), **values}.items():
+        page = page.replace(key, html.escape(str(value), quote=True))
+    response = HttpResponse(page, content_type="text/html; charset=utf-8")
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
 def build_urlpatterns(host):
     """Receive the Sentry boundary explicitly; tests supply a real DRF boundary."""
     class Permission(host.group_permission):
         scope_map = {**host.group_permission.scope_map,
                      "POST": ["event:read", "event:write", "event:admin"]}
 
-    class Base(host.group_endpoint):
+    class Base(SafeErrors, host.group_endpoint):
         permission_classes = (Permission,)
-
-        def handle_exception(self, exc):
-            if isinstance(exc, APIException):
-                return super().handle_exception(exc)
-            logger.error("shim_operation_failed error_kind=%s", type(exc).__name__,
-                         extra={"error_kind": type(exc).__name__})
-            return Response({"error": "operation_failed", "message": "The operation failed; inspect service logs"}, status=500)
 
     class Page(Base):
         renderer_classes = (TemplateHTMLRenderer, JSONRenderer)
@@ -40,17 +57,13 @@ def build_urlpatterns(host):
         def get(self, request, group):
             host.authorize(request, group)
             api = f"/api/0/organizations/{group.project.organization_id}/issues/{group.id}/stoopwatch/"
-            page = files("stoopwatch_sentry").joinpath("page.html").read_text()
-            values = {"@@API@@": api, "@@CSRF@@": get_token(request._request),
+            values = {"@@API@@": api,
                       "@@REPOS@@": f"/api/0/projects/{group.project.organization_id}/{group.project_id}/stoopwatch/repositories/",
                       "@@AVAILABLE@@": f"/api/0/organizations/{group.project.organization_id}/repos/",
+                      "@@SETTINGS@@": f"/stoopwatch/{group.project.organization_id}/projects/{group.project_id}/settings/",
                       "@@USER@@": str(request.user.id),
                       "@@ISSUE@@": str(group.id), "@@TITLE@@": str(getattr(group, "title", "Issue"))}
-            for key, value in values.items():
-                page = page.replace(key, html.escape(value, quote=True))
-            response = HttpResponse(page, content_type="text/html; charset=utf-8")
-            response["Cache-Control"] = "private, no-store"
-            return response
+            return render_page(request, "page.html", values)
 
     class Action(Base):
         action = ""
@@ -137,7 +150,7 @@ def build_urlpatterns(host):
             return StreamingHttpResponse(result.content, status=result.status_code, headers=result.headers)
 
     def asset(request, name):
-        if name not in {"page.js", "page.css"}:
+        if name not in {"page.js", "page.css", "settings.js"}:
             raise NotFound()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
@@ -146,7 +159,7 @@ def build_urlpatterns(host):
 
     patterns = [re_path(r"^stoopwatch/(?P<organization_id_or_slug>[^/]+)/(?P<issue_id>[0-9]+)/$",
                         host.decorate(Page).as_view(), name="stoopwatch-issue"),
-                re_path(r"^stoopwatch/assets/(?P<name>page\.(?:js|css))$", asset, name="stoopwatch-asset"),
+                re_path(r"^stoopwatch/assets/(?P<name>page\.(?:js|css)|settings\.js)$", asset, name="stoopwatch-asset"),
                 re_path("^" + API_PREFIX + "bridge/$", host.decorate(Bridge).as_view(), name="stoopwatch-bridge"),
                 re_path("^" + API_PREFIX + r"dependencies/(?P<repository_id>[0-9]+)\.git/(?P<route>.+)$",
                         host.decorate(Dependencies).as_view(), name="stoopwatch-dependency")]

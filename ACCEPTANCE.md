@@ -6,7 +6,7 @@ PostgreSQL tests used a disposable native localhost process and isolated databas
 
 ## Automated verification
 
-**260 Python tests passed, zero skipped**, plus **4 JavaScript UI tests**.
+**305 Python tests passed, zero skipped**, plus **11 JavaScript UI tests**.
 Ruff, Python compilation, JavaScript syntax and Git whitespace checks passed.
 Both wheels built; the shim wheel contains its page assets, no backend package,
 and no dependency declarations that could upgrade Sentry's environment. The image
@@ -28,16 +28,33 @@ Coverage includes:
 - Real recursive Git checkouts, nested and repeated submodules, symlinks, native
   SCM grant verification, fresh grants after spooling, and fetch-only transport.
 - Skills-lock v1/v2 integrity, supporting files, Git/local/npm/well-known sources,
-  and reuse of verified skills after their upstream source changes.
+  matching installed `.agents/skills` reuse without network, and reuse of verified
+  skills after their upstream source changes. Official Skills handles separate
+  repository catalogs, untrusted instruction delivery and supporting resources;
+  the generic source reader retains access to oversized/binary resources.
+- PostgreSQL-backed organization profiles/project choices, cross-pod updates,
+  stale revisions including delete/recreate, reference-safe concurrent mutations,
+  encrypted organization-bound credentials, redacted responses/logs, and current
+  enablement/repository authorization during execution.
 - Real Django/DRF requests through the shim with explicit native Sentry boundaries:
   session/CSRF, current access, repository linking, safe preview and authenticated
-  Markdown downloads. Four JavaScript behavior tests cover page actions.
+  Markdown downloads. Settings routes add independent project/organization write
+  permissions, current signed authorization, CSRF and immutable route scope.
+  Eleven JavaScript behavior tests cover issue and settings page actions.
 
 The independent review identified cancellation during threaded archive restoration
 and database-pool starvation during concurrent transfers. Both were fixed and have
 regressions. Review also consolidated stage definitions and clarified provenance.
 The final targeted recheck found no remaining blocking issue; this is a review
 result, not proof that the software has no defects.
+
+The UI/skills review also found cancellation blocked after a project was disabled,
+skill alias/canonical-name mismatches, ambiguous optional-name discovery and
+recoverable official skill reads terminating at the SDK retry boundary. Each has
+a regression. The independent skills reviewer repeated the original failure
+cases successfully after the fixes, including binary-read recovery and correct
+evidence hashes; the cancellation regression exercises the signed API and actual
+PostgreSQL store while retaining current Sentry access and run ownership checks.
 
 ## Large source and storage checks
 
@@ -77,6 +94,13 @@ Model capacities came from models.dev's `zai-coding-plan` metadata: context
 1,000,000 and output 131,072. These are observed catalog values, not application
 defaults. Fixture/local tests do not call live Sentry or SCM services.
 
+A subsequent **official Skills** live check used a repository-local
+`skills-lock.json` to restore a skill and its supporting reference. GLM loaded
+the skill through PydanticAI Harness, read and cited the supporting file, and
+produced a validated brief: **4 model calls, 6 tool calls, 33,015 input tokens and
+956 output tokens**. The **64,072-byte** source file remained unchanged. This
+check also used disposable local source and did not contact Sentry or SCM.
+
 ## Reproduce
 
 Install the dependencies described in [README.md](README.md). Provide a PostgreSQL
@@ -86,7 +110,7 @@ role allowed to create disposable databases and a base database ending in `_test
 export STOOPWATCH_TEST_DATABASE_URL='postgresql://USER:PASSWORD@HOST:PORT/stoopwatch_test'
 uv run --no-sync pytest -q tests
 uv run --no-sync ruff check .
-node --test tests/test_shim_page.mjs
+node --test tests/test_shim_page.mjs tests/test_settings_page.mjs
 ```
 
 Without the database variable, PostgreSQL tests skip; that is incomplete
@@ -104,6 +128,7 @@ Live checks are explicit and billable:
 ```sh
 uv run --no-sync stoopwatch --config config.local.json probe-model --profile zai-coding
 uv run --no-sync python tests/live_hunch.py --config config.local.json --profile zai-coding --output hunch.md
+uv run --no-sync python tests/live_hunch.py --config config.local.json --profile zai-coding --with-skill --output hunch-with-skill.md
 ```
 
 ## Deployment validation still needed

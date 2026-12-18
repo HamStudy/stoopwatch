@@ -14,8 +14,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
-import yaml
-
 from .domain import StoopwatchError
 from .workspace import Git, relative_path, restore_tree
 
@@ -53,17 +51,9 @@ def _inside(root: Path, path: Path) -> Path:
     return resolved
 
 
-def _frontmatter(content: bytes) -> dict:
-    match = FRONTMATTER.match(content.decode("utf-8"))
-    if not match:
-        raise StoopwatchError("skill_missing", "A skill requires SKILL.md with name and description frontmatter")
-    value = yaml.safe_load(match[2])
-    if not isinstance(value, dict) or not isinstance(value.get("name"), str) or not isinstance(value.get("description"), str):
-        raise StoopwatchError("skill_missing", "Skill name and description must be text")
-    return value
-
-
 def _rename(content: bytes, name: str) -> bytes:
+    # skills-lock aliases hash the installed name, so preserve npx skills' exact
+    # frontmatter rename without implementing skill parsing or presentation.
     raw = content.decode("utf-8")
     match = FRONTMATTER.match(raw)
     if match is None:
@@ -116,6 +106,73 @@ def collect_files(selected: Path, boundary: Path) -> tuple[dict[str, bytes], dic
     return files, paths, modes, sorted(warnings)
 
 
+def _verified_files(selected: Path, boundary: Path, entry: dict, name: str, version: int, *, rename: bool):
+    files, paths, modes, warnings = collect_files(selected, boundary)
+    if "SKILL.md" not in files:
+        raise StoopwatchError("skill_missing", "The locked skill is missing SKILL.md")
+    if rename and entry.get("skillName", name) != name:
+        files["SKILL.md"] = _rename(files["SKILL.md"], name)
+    if entry.get("computedHashScope") == "skill-file":
+        files = {"SKILL.md": files["SKILL.md"]}
+        warnings.append("only_skill_file_is_locked")
+    elif entry.get("computedHashScope") is not None:
+        raise StoopwatchError("invalid_lock", "Unsupported skill hash scope")
+    if content_hash(files, version) != entry["computedHash"]:
+        raise StoopwatchError("integrity_mismatch", "Skill files do not match their recorded lock hash")
+    return files, paths, modes, warnings
+
+
+async def _definition(directory: Path, name: str, scratch: Path):
+    """Use an isolated standard library view; upstream owns all name/YAML rules."""
+    from pydantic_ai.workspaces import LocalWorkspaceBackend
+    from pydantic_ai_harness import Skills
+
+    relative_path(name)
+    if "/" in name:
+        raise StoopwatchError("invalid_lock", "Invalid locked skill name")
+    library = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="validate-", dir=scratch))
+    try:
+        actual = await asyncio.to_thread(directory.resolve)
+        await asyncio.to_thread((library / name).symlink_to, actual, target_is_directory=True)
+        catalog = await Skills(library, workspace=LocalWorkspaceBackend(scratch)).load()
+        return catalog.skills[0] if len(catalog.skills) == 1 else None
+    finally:
+        await asyncio.to_thread(shutil.rmtree, library, True)
+
+
+async def validate_skill_packages(rows: list[dict], work_root: Path) -> list[dict]:
+    """Validate final installed bytes and migrate cached rows without refetching.
+
+    The lock name remains the installed directory/hash identity. The official
+    loader's canonical name is the tool/citation identity. Rejected packages are
+    removed from this prepared library so they cannot collide with a valid one.
+    """
+    await asyncio.to_thread(work_root.mkdir, parents=True, exist_ok=True, mode=0o700)
+    output, names = [], set()
+    for row in rows:
+        if row.get("status") != "ready":
+            output.append(row)
+            continue
+        lock_name = row.get("lock_name", row["name"])
+        directory = Path(row["path"])
+        try:
+            definition = await _definition(directory, lock_name, work_root)
+            if definition is None:
+                raise StoopwatchError("invalid_skill", "The installed skill is invalid under the official Agent Skills format")
+            if definition.name in names:
+                raise StoopwatchError("skill_name_conflict", "Another locked skill has the same canonical Agent Skills name; rename this lock entry")
+            names.add(definition.name)
+            output.append({**row, "lock_name": lock_name, "name": definition.name,
+                           "description": definition.description})
+        except (StoopwatchError, OSError, ValueError) as error:
+            await asyncio.to_thread(shutil.rmtree, directory, True)
+            output.append({"name": lock_name, "lock_name": lock_name, "status": "error",
+                           "code": getattr(error, "kind", "skill_unavailable"),
+                           "message": error.safe_message if isinstance(error, StoopwatchError)
+                           else "The installed skill could not be validated"})
+    return output
+
+
 def _unpack(data: bytes, destination: Path) -> None:
     if zipfile.is_zipfile(io.BytesIO(data)):
         # Convert zip entries to the same audited tar extractor rather than
@@ -165,25 +222,17 @@ class SkillsResolver:
                     relative_path(name)
                     if "/" in name or not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not isinstance(entry.get("computedHash"), str) or not re.fullmatch(r"[a-f0-9]{64}", entry["computedHash"]):
                         raise StoopwatchError("invalid_lock", "Invalid locked skill identity or hash")
-                    for field in ("skillName", "skillPath", "sourceUrl", "sourceType"):
+                    for field in ("skillName", "skillPath", "sourceUrl", "sourceType", "commit"):
                         if field in entry and not isinstance(entry[field], str):
                             raise StoopwatchError("invalid_lock", "Invalid locked skill source metadata")
-                    source, boundary, commit = await self._source(entry, workspace, scratch, cache, name)
-                    selected = self._select(source, entry, name)
-                    files, paths, modes, warnings = await asyncio.to_thread(collect_files, selected, boundary)
-                    skill_file = next((path for path in files if path.lower() == "skill.md"), None)
-                    if skill_file is None:
-                        raise StoopwatchError("skill_missing", "The locked skill is missing SKILL.md")
-                    description = _frontmatter(files[skill_file])["description"]
-                    if entry.get("skillName", name) != name:
-                        files[skill_file] = _rename(files[skill_file], name)
-                    if entry.get("computedHashScope") == "skill-file":
-                        files = {skill_file: files[skill_file]}
-                        warnings.append("only_skill_file_is_locked")
-                    elif entry.get("computedHashScope") is not None:
-                        raise StoopwatchError("invalid_lock", "Unsupported skill hash scope")
-                    if content_hash(files, value["version"]) != entry["computedHash"]:
-                        raise StoopwatchError("integrity_mismatch", "Skill files do not match their recorded lock hash")
+                    prepared = await self._installed(workspace, entry, name, value["version"], scratch)
+                    if prepared is None:
+                        source, boundary, commit = await self._source(entry, workspace, scratch, cache, name)
+                        selected, definition = await self._select(source, entry, name, scratch)
+                        prepared = (await asyncio.to_thread(_verified_files, selected, boundary, entry, name,
+                                                           value["version"], rename=True), definition, commit)
+                    (files, paths, modes, warnings), definition, commit = prepared
+                    description = definition.description
                     target = destination / name
                     if target.exists() or target.is_symlink():
                         raise StoopwatchError("conflict", "Skill destination must be empty before restoration")
@@ -195,14 +244,28 @@ class SkillsResolver:
                     output.append({"name": name, "status": "ready", "description": description, "path": str(target),
                                    "source": entry["source"], "source_type": entry.get("sourceType"), "commit": commit,
                                    "files": sorted(files), "source_paths": {path: paths[path] for path in files}, "warnings": warnings})
-                except (StoopwatchError, OSError, ValueError, KeyError, yaml.YAMLError) as error:
+                except (StoopwatchError, OSError, ValueError, KeyError) as error:
                     output.append({"name": name, "status": "error", "code": getattr(error, "kind", "source_unavailable"),
                                    "message": error.safe_message if isinstance(error, StoopwatchError) else "Locked skill source could not be restored or verified"})
-            return output
+            return await validate_skill_packages(output, scratch)
         finally:
             await asyncio.to_thread(shutil.rmtree, scratch, True)
 
-    def _select(self, root: Path, entry: dict, name: str) -> Path:
+    async def _installed(self, workspace: Path, entry: dict, name: str, version: int, scratch: Path):
+        """Reuse npx skills' canonical installed tree only when its lock still verifies."""
+        installed = workspace / ".agents" / "skills" / name
+        if not installed.exists():
+            return None
+        try:
+            _inside(workspace, installed)
+            selected, definition = await self._select(installed, {"skillName": name}, name, scratch)
+            verified = await asyncio.to_thread(_verified_files, selected, workspace, entry, name,
+                                               version, rename=False)
+            return verified, definition, entry.get("commit")
+        except (StoopwatchError, OSError, ValueError, KeyError):
+            return None  # Changed or incomplete installs are restored from the recorded source.
+
+    async def _select(self, root: Path, entry: dict, name: str, scratch: Path) -> tuple[Path, object]:
         expected = entry.get("skillName", name)
         if entry.get("skillPath"):
             path = root.joinpath(*relative_path(entry["skillPath"]).parts)
@@ -230,14 +293,19 @@ class SkillsResolver:
             discover(root, set())
         matches = []
         for candidate in candidates:
-            names = [path for path in candidate.iterdir() if path.name.lower() == "skill.md"]
             try:
-                if len(names) == 1 and _frontmatter(_inside(root, names[0]).read_bytes())["name"].lower() == expected.lower():
-                    matches.append(candidate)
-            except (StoopwatchError, OSError, ValueError, yaml.YAMLError):
+                _inside(root, candidate / "SKILL.md")
+                original = await _definition(candidate, candidate.name, scratch)
+                selected = await _definition(candidate, expected, scratch)
+                # Name-omitted skills derive identity from their real directory.
+                # Explicit names stored in differently named source folders can
+                # still be selected using the lock's recorded skillName.
+                if selected is not None and (original is None or original.name == selected.name):
+                    matches.append((candidate, selected))
+            except (StoopwatchError, OSError, ValueError):
                 continue
         if len(matches) != 1:
-            raise StoopwatchError("skill_missing", "The locked skill name or path is missing or ambiguous")
+            raise StoopwatchError("skill_missing", "The locked skill name or path is missing, invalid, or ambiguous")
         return matches[0]
 
     async def _source(self, entry: dict, workspace: Path, scratch: Path, cache: dict, name: str) -> tuple[Path, Path, str | None]:

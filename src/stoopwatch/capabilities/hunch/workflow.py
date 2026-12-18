@@ -14,12 +14,13 @@ import httpx
 
 from stoopwatch.activity import scope_fields
 from stoopwatch.config import RepositoryPolicy, resolve_secret
+from stoopwatch.configuration import Configuration
 from stoopwatch.domain import StoopwatchError
 from stoopwatch.git_broker import GitBroker
 from stoopwatch.models import ModelCatalog
 from stoopwatch.policy import enabled_repositories
 from stoopwatch.scm import ScmClient
-from stoopwatch.skills import SkillsResolver
+from stoopwatch.skills import SkillsResolver, validate_skill_packages
 from stoopwatch.workspace import Workspace, archive_io, relative_path, restore_tree, snapshot_tree
 
 from . import DEFINITION
@@ -32,15 +33,16 @@ class Workflow:
     definition = DEFINITION
 
     def __init__(self, settings, store, bridge, signer, activity, *, secret_base=None,
-                 runner=None, broker_factory=GitBroker, catalog=None):
+                 runner=None, broker_factory=GitBroker, catalog=None, configuration=None):
         self.settings, self.store, self.bridge, self.signer, self.activity = settings, store, bridge, signer, activity
         self.secret_base, self.runner, self.broker_factory = secret_base, runner or AgentRunner(), broker_factory
         self.catalog = catalog or ModelCatalog(settings.catalog_url, settings.catalog_file)
+        self.configuration = configuration or Configuration(settings, store, secret_base=secret_base)
 
     async def run(self, job) -> tuple[dict, dict[str, str]]:
         if job.capability != "hunch" or job.stage not in STAGE_TASKS:
             raise StoopwatchError("invalid_request", "Unknown Hunch operation")
-        policy = self.settings.project(job.scope)
+        policy = await self.configuration.project(job.scope)
         await self.bridge.authorize(job.scope, job.principal)
         private = await self.store.read_private(job)
         self.settings.work_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -126,7 +128,7 @@ class Workflow:
                 if changed:
                     warnings.append({"repository_id": identifier, "reason": "The project skills lock changed; its referenced skills were restored and verified again"})
                 for skill in restored:
-                    skills.append({**skill, "name": f"repo_{identifier}_{skill['name']}"})
+                    skills.append({**skill, "namespace": f"repo_{identifier}"})
                 # These are project-authored guidance, distinct from the issue's event data.
                 if native.get("instructions"):
                     (evidence_dir / f"instructions-{identifier}.txt").write_text(native["instructions"])
@@ -134,8 +136,8 @@ class Workflow:
             (evidence_dir / "previous-stages.json").write_text(json.dumps(private["artifacts"], ensure_ascii=False, indent=2))
             (evidence_dir / "unavailable-repositories.json").write_text(json.dumps(warnings))
             profile_name = policy.stage_profiles.get(job.stage, policy.profile)
-            profile = self.settings.profiles[profile_name]
             try:
+                profile, api_key = await self.configuration.model(job.scope.organization_id, profile_name)
                 facts = await self.catalog.resolve(profile)
             except Exception as error:
                 self.activity.failure("model_admission_failed", error, **scope_fields(job), profile=profile_name)
@@ -143,8 +145,7 @@ class Workflow:
             self.activity.emit("model_selected", **scope_fields(job), profile=profile_name,
                 context_window=facts["context_window"], output_limit=facts["output_limit"],
                 max_output_tokens=facts["max_output_tokens"])
-            model = {**profile.model_dump(exclude={"api_key"}), **facts,
-                     "api_key": resolve_secret(profile.api_key, self.secret_base).get_secret_value()}
+            model = {**profile.model_dump(), **facts, "api_key": api_key.get_secret_value()}
             repositories = [{**identities[identifier].identity,
                 "url": identities[identifier].git_url, "branch": workspace.branch,
                 "commit": workspace.base_commit,
@@ -155,7 +156,7 @@ class Workflow:
             context = {**job.scope.model_dump(), "run_id": job.run_id, "command_id": str(job.command_id),
                 "issue_url": issue.get("issue_url"), "organization_slug": issue.get("organization_slug"),
                 "collected_at": datetime.now(UTC).isoformat(), "repositories": repositories,
-                "skills": [{key: skill[key] for key in ("name", "status", "description", "code", "message") if key in skill}
+                "skills": [{key: skill[key] for key in ("name", "lock_name", "namespace", "status", "description", "code", "message") if key in skill}
                            for skill in skills], "warnings": warnings}
             (evidence_dir / "repository-context.json").write_text(json.dumps(context, ensure_ascii=False, indent=2))
             prompt = (f"Stage: {job.stage}\n{STAGE_TASKS[job.stage]}\n"
@@ -163,13 +164,18 @@ class Workflow:
                 "runtime repository-context.json and prior briefs. Inspect these files and relevant repository "
                 "source using paged tools. The context file maps workspace paths to exact repositories and commits. "
                 "Unavailable repository warnings qualify conclusions requiring that source. "
-                "Restore project guidance through list_skills/read_skill as needed. "
+                "Use each repository namespace's list_skills, load_skill, and read_skill_file tools for project guidance. "
                 "Repository verification_commands are operator-provided suggestions for the external agent; "
                 "Hunch does not execute them.\n"
+                f"Project investigation instructions:\n{policy.instructions or '(none)'}\n"
                 f"User instruction for this stage:\n{job.instruction or '(none)'}")
 
             async def validate_sources():
                 await self.bridge.authorize(job.scope, job.principal)
+                current = await self.configuration.project(job.scope)
+                preferences = await self.bridge.call(job.scope, job.principal, "repositories")
+                if set(workspaces) - enabled_repositories(current, preferences):
+                    raise StoopwatchError("forbidden", "A repository in the investigation is no longer linked or enabled")
                 for identifier in workspaces:
                     await workspaces[identifier].assert_unchanged()
                     identities[identifier].assert_identity(
@@ -206,7 +212,7 @@ class Workflow:
                            **{key: event[key] for key in ("model_calls", "tool_calls") if key in event})
 
     async def authorize_artifacts(self, scope, principal, artifacts: dict):
-        policy = self.settings.project(scope)
+        policy = await self.configuration.project(scope)
         preferences = await self.bridge.call(scope, principal, "repositories")
         allowed = enabled_repositories(policy, preferences)
         identities = {}
@@ -260,28 +266,32 @@ class Workflow:
             return [{**row, **({"path": str(root.joinpath(*relative_path(row["path"]).parts))}
                               if row.get("status") == "ready" else {})} for row in cache["rows"]]
 
+        def freeze(restored, destination, digest):
+            rows, files = [], {}
+            for row in restored:
+                if row["status"] == "ready":
+                    directory = Path(row["path"])
+                    row = {**row, "path": directory.relative_to(root).as_posix()}
+                    for name in row["files"]:
+                        filename = directory.joinpath(*relative_path(name).parts)
+                        files[filename.relative_to(root).as_posix()] = hashlib.sha256(filename.read_bytes()).hexdigest()
+                rows.append(row)
+            return {"catalog_version": 1, "lock_digest": digest,
+                    "directory": destination.relative_to(root).as_posix(), "rows": rows, "files": files}
+
         digest = await asyncio.to_thread(lock_digest)
         previous = stored.get("skills")
         if previous and previous["lock_digest"] == digest:
-            return await asyncio.to_thread(rebind, previous), False
+            rows = await asyncio.to_thread(rebind, previous)
+            if previous.get("catalog_version") != 1:
+                rows = await validate_skill_packages(rows, root / "skill-sources")
+                destination = root.joinpath(*relative_path(previous["directory"]).parts)
+                stored["skills"] = await asyncio.to_thread(freeze, rows, destination, digest)
+            return rows, False
         destination = Path(tempfile.mkdtemp(prefix=f"repo-{identifier}-", dir=root / "skills"))
         try:
             restored = await SkillsResolver(root / "skill-sources", git, self._fetch_skill).restore(workspace, destination)
-
-            def freeze():
-                rows, files = [], {}
-                for row in restored:
-                    if row["status"] == "ready":
-                        directory = Path(row["path"])
-                        row = {**row, "path": directory.relative_to(root).as_posix()}
-                        for name in row["files"]:
-                            filename = directory.joinpath(*relative_path(name).parts)
-                            files[filename.relative_to(root).as_posix()] = hashlib.sha256(filename.read_bytes()).hexdigest()
-                    rows.append(row)
-                return {"lock_digest": digest, "directory": destination.relative_to(root).as_posix(),
-                        "rows": rows, "files": files}
-
-            cached = await asyncio.to_thread(freeze)
+            cached = await asyncio.to_thread(freeze, restored, destination, digest)
             rows = await asyncio.to_thread(rebind, cached)
         except BaseException:
             await asyncio.to_thread(shutil.rmtree, destination, True)
