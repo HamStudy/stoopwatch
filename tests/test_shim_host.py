@@ -1,0 +1,93 @@
+"""Exercise production policy code with explicit native identity/model boundaries."""
+
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from django.test import override_settings
+from rest_framework.exceptions import NotFound, PermissionDenied
+from stoopwatch_sentry.host import SentryHost
+
+
+def module(monkeypatch, name, **attributes):
+    value = ModuleType(name)
+    value.__dict__.update(attributes)
+    monkeypatch.setitem(sys.modules, name, value)
+
+
+@pytest.fixture
+def policy(monkeypatch):
+    state = SimpleNamespace(actor_id=7, opted_out=False, coding=True, scope=True)
+    context = SimpleNamespace(actor=SimpleNamespace(type="user"), organization_id=11, project_id=4)
+    module(monkeypatch, "sentry.auth.principal", acting_user_id=lambda user: state.actor_id)
+    module(monkeypatch, "sentry.viewer_context", ActorType=SimpleNamespace(SERVICE_ACCOUNT="service_account"),
+           viewer_context_from_header=lambda header: context if header == "valid" else None)
+    organization = SimpleNamespace(get_option=lambda key, default=None: {
+        "sentry:hide_ai_features": state.opted_out, "sentry:enable_seer_coding": state.coding,
+    }.get(key, default))
+    group = SimpleNamespace(project=SimpleNamespace(organization_id=11, organization=organization),
+                            project_id=4, organization=organization)
+    request = SimpleNamespace(user=object(), headers={"X-Viewer-Context": "valid"},
+                              access=SimpleNamespace(has_any_project_scope=lambda project, scopes: state.scope))
+    return SentryHost.__new__(SentryHost), state, context, request, group
+
+
+def test_current_policy_denies_disabled_opted_out_or_missing_actor(policy):
+    host, state, _, request, group = policy
+    with override_settings(STOOPWATCH_ENABLED=True):
+        host.authorize(request, group)
+        state.opted_out = True
+        with pytest.raises(PermissionDenied):
+            host.authorize(request, group)
+        state.opted_out = False
+        state.actor_id = None
+        with pytest.raises(PermissionDenied):
+            host.authorize(request, group)
+    with override_settings(STOOPWATCH_ENABLED=False), pytest.raises(NotFound):
+        host.authorize(request, group)
+
+
+@pytest.mark.parametrize("field,value", [("organization_id", 99), ("project_id", 99), ("actor", SimpleNamespace(type="service_account"))])
+def test_viewer_cannot_cross_project_or_replace_human_with_service_account(policy, field, value):
+    host, _, context, request, group = policy
+    setattr(context, field, value)
+    with override_settings(STOOPWATCH_ENABLED=True), pytest.raises(PermissionDenied):
+        host.authorize(request, group)
+
+
+def test_hunch_uses_current_event_read_access_without_coding_opt_in(policy):
+    host, state, _, request, group = policy
+    scopes_seen = []
+    request.access.has_any_project_scope = lambda project, scopes: scopes_seen.append(scopes) or state.scope
+    with override_settings(STOOPWATCH_ENABLED=True):
+        state.coding = False
+        host.authorize(request, group)
+        assert scopes_seen[-1] == ["event:read", "event:write", "event:admin"]
+        state.scope = False
+        with pytest.raises(PermissionDenied, match="read scope"):
+            host.authorize(request, group)
+
+
+def test_issue_bridge_converts_native_pydantic_response_before_json_render(monkeypatch):
+    module(monkeypatch, "sentry.api.serializers", EventSerializer=object, serialize=lambda *args, **kwargs: None)
+    module(monkeypatch, "sentry.seer.agent.tools", get_issue_details=lambda **kwargs: SimpleNamespace(
+        dict=lambda: {"issue": {"id": "12"}, "issue_url": "https://untrusted.test/", "organization_slug": "wrong"}))
+    module(monkeypatch, "sentry.seer.autofix.utils", read_preference_from_sentry_db=lambda project: None)
+    group = SimpleNamespace(id=12, project=SimpleNamespace(organization_id=11),
+                            organization=SimpleNamespace(slug="actual-org"),
+                            get_absolute_url=lambda: "https://actual-org.sentry.test/prefix/issues/12/")
+    assert SentryHost.__new__(SentryHost).evidence(group, "issue") == {
+        "issue": {"id": "12"}, "issue_url": "https://actual-org.sentry.test/prefix/issues/12/",
+        "organization_slug": "actual-org", "details_available": True}
+
+
+def test_issue_permalink_survives_missing_native_details(monkeypatch):
+    module(monkeypatch, "sentry.api.serializers", EventSerializer=object, serialize=lambda *args, **kwargs: None)
+    module(monkeypatch, "sentry.seer.agent.tools", get_issue_details=lambda **kwargs: None)
+    module(monkeypatch, "sentry.seer.autofix.utils", read_preference_from_sentry_db=lambda project: None)
+    group = SimpleNamespace(id=12, project=SimpleNamespace(organization_id=11),
+                            organization=SimpleNamespace(slug="actual-org"),
+                            get_absolute_url=lambda: "https://sentry.test/organizations/actual-org/issues/12/")
+    assert SentryHost.__new__(SentryHost).evidence(group, "issue") == {
+        "issue_url": "https://sentry.test/organizations/actual-org/issues/12/",
+        "organization_slug": "actual-org", "details_available": False}

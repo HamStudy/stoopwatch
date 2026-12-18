@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "database": {
+    "kind": "env",
+    "name": "STOOPWATCH_DATABASE_URL"
+  },
+  "sentry": {
+    "base_url": "https://sentry.example.com",
+    "signing_secrets": [
+      {
+        "kind": "env",
+        "name": "SEER_API_SHARED_SECRET"
+      }
+    ],
+    "scm_rpc_secret": {
+      "kind": "env",
+      "name": "SCM_RPC_SHARED_SECRET"
+    },
+    "git_private_key": {
+      "kind": "env",
+      "name": "STOOPWATCH_GIT_PRIVATE_KEY"
+    },
+    "timeout_seconds": 30
+  },
+  "profiles": {
+    "zai-coding": {
+      "provider": "openai",
+      "api_mode": "chat",
+      "model": "glm-5.3-flash",
+      "base_url": "https://api.z.ai/api/coding/paas/v4",
+      "api_key": {
+        "kind": "env",
+        "name": "ZAI_API_KEY"
+      },
+      "catalog_provider": "zai-coding-plan",
+      "settings": {},
+      "output_validation_retries": 2
+    }
+  },
+  "projects": [
+    {
+      "organization_id": 1,
+      "project_id": 1,
+      "profile": "zai-coding",
+      "stage_profiles": {},
+      "use_linked_repositories": true,
+      "repositories": [],
+      "mcp_servers": []
+    }
+  ],
+  "mcp_servers": [],
+  "work_root": "/tmp/stoopwatch",
+  "worker_concurrency": 1,
+  "lease_seconds": 60,
+  "poll_seconds": 1,
+  "host": "0.0.0.0",
+  "port": 3000,
+  "environment": "production"
+}

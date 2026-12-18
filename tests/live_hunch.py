@@ -1,0 +1,70 @@
+"""Live Hunch acceptance using disposable local source and the configured model.
+
+This script makes billable model requests. It never connects to Sentry or SCM,
+executes proposed verification commands, edits source, or publishes changes.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import shutil
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+from stoopwatch.capabilities.hunch.agent import AgentRequest, AgentRunner
+from stoopwatch.capabilities.hunch.report import render_markdown
+from stoopwatch.config import load_settings, resolve_secret
+from stoopwatch.models import ModelCatalog
+
+
+async def main(args):
+    settings, base = load_settings(args.config)
+    profile = settings.profiles[args.profile]
+    facts = await ModelCatalog(settings.catalog_url, settings.catalog_file).resolve(profile)
+    settings.work_root.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="live-hunch-", dir=settings.work_root))
+    try:
+        workspace = root / "workspace"
+        workspace.mkdir()
+        source = workspace / "calculator.py"
+        source.write_text("# Existing application context.\n" * 2000 +
+            "\ndef discounted_price(price, percent):\n    return price * (1 - percent)\n")
+        (workspace / "README.md").write_text("discounted_price in calculator.py must interpret percent in percentage points.\n")
+        original = hashlib.sha256(source.read_bytes()).hexdigest()
+        model = {**profile.model_dump(exclude={"api_key"}), **facts,
+                 "api_key": resolve_secret(profile.api_key, base).get_secret_value()}
+        result = await AgentRunner().run(AgentRequest(stage="investigate",
+            prompt="Investigate the reported failure: discounted_price(100, 20) returns -1900 instead of 80. "
+                "Inspect the source and README, identify the cause with observed evidence citations, "
+                "and return a complete structured brief proposing the minimal fix and verification for an external agent. "
+                "This is a disposable fixture, so deployment impact is unknown. Do not invent repository identity.",
+            workspace=workspace, state_dir=root / "state", model=model,
+            max_iterations=profile.max_iterations, timeout_seconds=profile.timeout_seconds))
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == original, "Hunch must not change source"
+        assert result.report is not None and result.report.status == "ready"
+        assert result.usage["tool_calls"] >= 1 and result.report.evidence
+        assert any(item.source == "calculator.py" for item in result.report.evidence)
+        assert result.report.proposed_fix and result.report.acceptance_criteria
+        context = {"organization_id": "fixture", "project_id": "fixture", "group_id": "fixture",
+            "run_id": "live-acceptance", "command_id": "live-acceptance", "collected_at": datetime.now(UTC).isoformat(),
+            "repositories": [], "sources": result.provenance["sources"],
+            "warnings": [{"repository_id": "fixture", "reason": "Disposable local source; no Sentry or SCM connection was used."}]}
+        markdown = render_markdown(result.report, context)
+        output = await asyncio.to_thread(Path(args.output).resolve) if args.output else None
+        if output:
+            await asyncio.to_thread(output.write_text, markdown)
+        print(json.dumps({"status": "passed", "model": profile.model, "source_bytes": source.stat().st_size,
+            "source_unchanged": True, "report_status": result.report.status, "usage": result.usage,
+            "brief": str(output) if output else None}))
+    finally:
+        await asyncio.to_thread(shutil.rmtree, root, True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--output", help="Optional Markdown artifact destination")
+    asyncio.run(main(parser.parse_args()))

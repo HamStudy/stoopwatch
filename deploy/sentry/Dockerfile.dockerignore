@@ -1,0 +1,8 @@
+**
+!dist/
+!dist/sentry-shim/
+!dist/sentry-shim/stoopwatch_sentry_shim-*.whl
+!deploy/
+!deploy/sentry/
+!deploy/sentry/Dockerfile
+!deploy/sentry/Dockerfile.dockerignore

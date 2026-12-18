@@ -1,0 +1,74 @@
+"""Authenticated calls to the separately installed Sentry shim and stock SCM RPC."""
+
+import hashlib
+import hmac
+import json
+from typing import Any
+
+import httpx
+
+from .auth import sign_headers
+from .domain import Principal, Scope, StoopwatchError
+
+
+def encoded(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+class SentryBridge:
+    def __init__(self, base_url: str, secret: str, scm_secret: str, client: httpx.AsyncClient, activity=None):
+        self.base_url = base_url.rstrip("/")
+        self.secret, self.scm_secret, self.client = secret, scm_secret, client
+        self.activity = activity
+        self.timeout_seconds = client.timeout.read
+
+    async def call(self, scope: Scope, principal: Principal, operation: str, **arguments: Any) -> Any:
+        principal.assert_scope(scope)
+        if operation not in {"authorize", "issue", "event", "repositories", "repository"}:
+            raise StoopwatchError("invalid_request", "Unknown Sentry evidence operation")
+        body = encoded({"operation": operation, **arguments})
+        path = f"/api/0/organizations/{scope.organization_id}/issues/{scope.group_id}/stoopwatch/bridge/"
+        value = await self.request("POST", path, body, sign_headers(body, principal, self.secret))
+        if operation == "authorize" and value.get("scope") != scope.model_dump():
+            raise StoopwatchError("forbidden", "The issue no longer belongs to the authorized project")
+        return value
+
+    async def authorize(self, scope: Scope, principal: Principal) -> None:
+        await self.call(scope, principal, "authorize")
+
+    async def repository(self, scope: Scope, principal: Principal, repository_id: int) -> dict[str, Any]:
+        return await self.call(scope, principal, "repository", repository_id=repository_id)
+
+    async def scm(self, scope: Scope, principal: Principal, repository_id: int,
+                  action: dict[str, Any] | None = None) -> Any:
+        if action is not None and (not isinstance(action, dict) or action.get("method") != "GET"):
+            raise StoopwatchError("forbidden", "Stoopwatch SCM access is read-only")
+        await self.repository(scope, principal, repository_id)
+        body = encoded({"type": "action", "data": action}) if action is not None else None
+        signed = body if body is not None else f"{scope.organization_id}{repository_id}".encode()
+        signature = "rpcsignature rpc0:" + hmac.new(self.scm_secret.encode(), signed, hashlib.sha256).hexdigest()
+        headers = {"Authorization": signature, "Content-Type": "application/json",
+                   "X-Organization-Id": str(scope.organization_id), "X-Repository-Id": str(repository_id),
+                   "X-Referrer": "stoopwatch", "X-Credentials-Set": "installation"}
+        return await self.request("POST" if action else "GET", "/api/0/internal/scm-rpc/", body, headers)
+
+    async def request(self, method: str, path: str, body: bytes | None,
+                      headers: dict[str, str]) -> Any:
+        status = None
+        try:
+            response = await self.client.request(method, self.base_url + path, content=body, headers=headers,
+                                                 follow_redirects=False)
+            status = response.status_code
+            if response.status_code in (401, 403):
+                raise StoopwatchError("forbidden", "Sentry refused the current operation")
+            if response.status_code == 404:
+                raise StoopwatchError("not_found", "The requested Sentry resource was not found")
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError, StoopwatchError) as exc:
+            error = exc if isinstance(exc, StoopwatchError) else StoopwatchError(
+                "sentry_unavailable", "Sentry request failed")
+            error.details = {"http_status": status}
+            if self.activity:
+                self.activity.failure("scm_rpc_failed" if path.startswith("/api/0/internal/scm") else "sentry_request_failed", error)
+            raise error from None

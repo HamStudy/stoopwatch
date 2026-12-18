@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stoopwatch · Hunch · Issue @@ISSUE@@</title><link rel="stylesheet" href="/stoopwatch/assets/page.css"></head>
+<body><main id="app" data-api="@@API@@" data-csrf="@@CSRF@@" data-user="@@USER@@"
+data-repositories="@@REPOS@@" data-available="@@AVAILABLE@@">
+<header><p>Stoopwatch · Hunch · Issue @@ISSUE@@</p><h1>@@TITLE@@</h1></header>
+<p>Hunch gathers evidence, investigates the issue and prepares a Markdown brief with a proposed fix for your coding agent.</p>
+<p>Stoopwatch is an independent companion for self-hosted Sentry. Not affiliated with or endorsed by Sentry. Full Seer feature parity is not a goal.</p>
+<p id="status" role="status">Ready to investigate this issue.</p>
+<div id="error" role="alert" hidden></div>
+<details><summary>Project repositories</summary><p>Link repositories installed through Sentry's GitHub or GitLab integration. Stoopwatch configuration also controls which repositories Hunch may investigate.</p>
+<ul id="repositories"></ul><label for="repository">Repository to link</label>
+<select id="repository"><option value="">Loading repositories…</option></select><button id="link-repository">Link repository</button>
+<p id="repository-status" role="status"></p></details>
+<label for="instruction">Instructions or feedback</label><textarea id="instruction" rows="4"></textarea>
+<nav aria-label="Hunch actions"><button data-action="start" data-stage="investigate">Investigate</button>
+<button id="refine" data-action="continue" data-stage="refine" disabled>Refine brief</button>
+<button id="retry" data-action="continue" disabled>Retry failed investigation</button>
+<button id="download" disabled>Download hunch.md</button>
+<button data-action="cancel" disabled>Cancel</button><button id="refresh" disabled>Refresh</button></nav>
+<section id="results" aria-live="polite"></section>
+</main><script src="/stoopwatch/assets/page.js" defer></script></body></html>

@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "target": {
+    "sentry_version": "26.11.0",
+    "sentry_commit": "c54c3cec809a38cc3a72d6a51e303f35b35b8b5e",
+    "self_hosted_commit": "ed4000de385bcd8393f588b28bd320d512b2f165",
+    "image_tag": "ghcr.io/getsentry/sentry:26.11.0",
+    "image_digest": "sha256:f62e403de4bc0fd68c17f6b9c0e3ff41c9f98350b2ddfa6933dbb3576205d9e1",
+    "selected_at": "2026-12-15",
+    "release_url": "https://github.com/getsentry/self-hosted/releases/tag/26.11.0"
+  },
+  "source_reference": {
+    "repository": "https://github.com/getsentry/sentry",
+    "commit": "c54c3cec809a38cc3a72d6a51e303f35b35b8b5e"
+  },
+  "contract_oracles": [
+    {
+      "name": "sentry-viewercontext",
+      "version": "0.2.0",
+      "url": "https://pypi.devinfra.sentry.io/wheels/sentry_viewercontext-0.2.0-py3-none-any.whl",
+      "sha256": "c9621daade77f995b0c24f602ba11b9c2269f93d6372dc0194ad71a8b1f4c29c",
+      "usage": "Public contract oracle; not bundled in the backend runtime"
+    },
+    {
+      "name": "PyJWT",
+      "version": "2.15.0",
+      "url": "https://pypi.devinfra.sentry.io/wheels/pyjwt-2.15.0-py3-none-any.whl",
+      "sha256": "7a3742debf6b879e912dbb9819ceec1594be812452b78c5f2e2dfc56564954f8",
+      "usage": "Public contract oracle; not bundled in the backend runtime"
+    },
+    {
+      "name": "sentry-scm",
+      "version": "4.0.0",
+      "url": "https://pypi.devinfra.sentry.io/wheels/sentry_scm-4.0.0-py3-none-any.whl",
+      "sha256": "cbcec14eafefe296542df8277e73291ab55aa58ba3fc5146bfe510df353ebc6c",
+      "usage": "Public contract oracle; not bundled in the backend runtime"
+    }
+  ],
+  "sources": [
+    {
+      "path": "src/sentry/seer/signed_seer_api.py",
+      "sha": "7f92992584da6865eb059ced05468c8de0c058ba",
+      "url": "https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/src/sentry/seer/signed_seer_api.py"
+    },
+    {
+      "path": "src/sentry/viewer_context.py",
+      "sha": "02e96e84e58e50110b585f145209c23ca905a68b",
+      "url": "https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/src/sentry/viewer_context.py"
+    },
+    {
+      "path": "src/sentry/scm/endpoints/scm_git.py",
+      "sha": "1ea80d506fd6ef01c3ab207c3ea411b828c64c74",
+      "url": "https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/src/sentry/scm/endpoints/scm_git.py"
+    },
+    {
+      "path": "src/sentry/scm/endpoints/scm_rpc.py",
+      "sha": "affdd47ec1d75c7249969969f2d406ebf1385a99",
+      "url": "https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/src/sentry/scm/endpoints/scm_rpc.py"
+    }
+  ]
+}

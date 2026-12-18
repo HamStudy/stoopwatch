@@ -1,0 +1,300 @@
+# Stoopwatch
+
+**Stoopwatch** is an independent companion for self-hosted Sentry. Its first
+capability, **Hunch**, investigates an issue and produces **`hunch.md`**: an
+evidence-backed diagnosis and proposed fix that you can hand to an external
+coding agent.
+
+Hunch reads issue context, repositories, project skills and configured MCP tools.
+It records what it found, what remains uncertain, and how the proposed change
+should be verified. You can refine the investigation before downloading the brief.
+Implementation, running checks and publishing changes belong to the receiving
+agent. Hunch has no built-in source editing, shell execution or publication tools.
+
+Stoopwatch is not affiliated with or endorsed by Sentry. Full feature parity with
+Sentry Seer is not a goal. Native `seer` identifiers refer to compatibility
+contracts, not this project's identity.
+
+The compatibility target is **Sentry 26.11.0**; see the
+[source and contract pins](compatibility/sentry-26.11.0/manifest.json).
+The implementation uses observable Sentry interfaces, not private Seer code.
+
+## How it fits
+
+```mermaid
+flowchart LR
+  U[Sentry-authenticated Stoopwatch page] --> B[Stoopwatch API and workers]
+  B <--> P[PostgreSQL]
+  B --> H[Hunch / PydanticAI agent loop]
+  H --> L[Configured LLM and read-only MCP tools]
+  B --> S[Sentry issue and SCM services]
+  S --> G[Existing GitLab or GitHub integrations]
+  B --> M[hunch.md]
+  M --> E[External implementation agent]
+```
+
+A separately packaged Django shim adds its own page and routes to Sentry through
+configuration. Upstream Sentry sources remain unchanged; the shim is custom
+integration code, not an official Sentry plugin framework. It uses Sentry's
+existing authentication, repository associations and integration credentials.
+
+Open **`/stoopwatch/<organization-id-or-slug>/<issue-id>/`** on your Sentry host.
+This page provides Investigate, Refine brief, Download, Cancel, Refresh and project
+repository links. It does not ungate or rename Sentry's native Autofix sidebar.
+No automatic navigation link is injected into Sentry's frontend.
+
+## Deployment requirements
+
+One dedicated container runs the HTTP service, workers, agent subprocesses and
+configured stdio MCP processes. Multiple Stoopwatch pods share PostgreSQL, whose
+queue and fenced leases prevent concurrent ownership of a command. Pods must use
+compatible application versions and the same project policies, model/MCP
+configuration and signing keys. Total concurrent commands are replicas multiplied
+by `worker_concurrency`. Each pod's database pool permits up to
+`max(4, worker_concurrency + 2)` connections, reserving capacity for lease and
+control operations during large transfers.
+
+| Requirement | Purpose |
+| --- | --- |
+| Existing Sentry plus the shim wheel | Authentication, issue data and shared GitLab/GitHub integration access |
+| PostgreSQL with persistent storage and backups | Durable runs, command queue, brief artifacts and workspace checkpoints |
+| Tool-capable OpenAI- or Anthropic-compatible endpoint | Hunch's investigation loop and structured report output |
+| Python 3.13–3.14, Git and ICU in the image | Runtime, recursive source checkout and legacy skills-lock hash verification |
+| Writable `work_root` on storage with enough free space | Clones, archive transfers, Git spools and agent temporary files; `/tmp/stoopwatch` by default |
+| Your selected MCP executables and dependencies | Optional tools, installed in the same image or reached over HTTP |
+
+There is no Docker socket/daemon, VM, Redis, per-task pod or separate agent server
+requirement. Node is only needed if your selected MCP executable needs it, or to
+run the repository's JavaScript development tests. The application does not build
+or launch containers.
+
+The default model catalog is models.dev. An offline catalog file or explicit
+model capacities removes that network dependency. Skills and MCP sources may
+require additional outbound access.
+
+## Install and configure
+
+For development, install Git, a C++ compiler, `pkg-config` and ICU development
+libraries, then:
+
+```sh
+uv sync --locked --extra server --extra agent --extra test
+cp config.example.json config.local.json
+# Edit the Sentry origin, project IDs and model settings; supply referenced secrets.
+export STOOPWATCH_CONFIG="$PWD/config.local.json"
+uv run --no-sync stoopwatch check-config
+uv run --no-sync stoopwatch probe-model --profile zai-coding
+uv run --no-sync stoopwatch serve
+```
+
+`check-config` validates configuration, resolves credentials and obtains model
+metadata. `probe-model` makes a **real, billable** tool-call round trip.
+
+For Kubernetes, put the complete configuration JSON in `STOOPWATCH_CONFIG_JSON`.
+Every setting is available through that variable, so a configuration file is not
+required. Use either inline JSON or `STOOPWATCH_CONFIG`, not both. Secrets are
+references, for example `{"kind":"env","name":"ZAI_API_KEY"}` or
+`{"kind":"file","path":"/run/secrets/zai-api-key"}`. Relative secret paths are
+resolved beside a configuration file and are not accepted with inline JSON.
+
+Provision the PostgreSQL database/user beforehand. The service creates its
+`stoopwatch` schema, tables and indexes on startup; its role needs database CREATE
+permission and ownership/DDL privileges for that schema. It does not create the
+database or user.
+
+The [example configuration](config.example.json) references:
+
+| Variable | Value |
+| --- | --- |
+| `STOOPWATCH_DATABASE_URL` | PostgreSQL URL for a dedicated database/user |
+| `SEER_API_SHARED_SECRET` | Native request/viewer signing secret shared with Sentry |
+| `SCM_RPC_SHARED_SECRET` | Native SCM RPC secret shared with Sentry |
+| `STOOPWATCH_GIT_PRIVATE_KEY` | Ed25519 PKCS#8 PEM; configure its public key in Sentry |
+| `ZAI_API_KEY` | Z.ai **Coding Plan** account key |
+
+The example uses `https://api.z.ai/api/coding/paas/v4` with `glm-5.3-flash`.
+Profiles support `provider: "openai"` or `"anthropic"`; OpenAI additionally selects
+`api_mode: "chat"` or `"responses"`. Each profile has its own endpoint and key.
+`settings` passes PydanticAI model settings; `sdk_profile` supplies provider wire
+compatibility overrides. Endpoint compatibility is established by the probe and
+investigation tests, not by the provider's name alone.
+
+Model context/output capacities come from `catalog_provider` / `catalog_model`,
+an offline `catalog_file`, or explicit `context_window` / `output_limit`.
+Missing or ambiguous metadata fails visibly. Optional `max_output_tokens`,
+`max_iterations` and `timeout_seconds` are operator choices; there is no hidden
+4,096-token or 50-call default. `output_validation_retries` controls report
+validation repairs (default **2**, also shown in the example); use 0 to reject an
+invalid report immediately. These repairs remain model calls and count toward
+`max_iterations` when configured. Provider HTTP retries remain disabled. A
+project's `stage_profiles` may choose profiles
+for `investigate` and `refine`. Restart the service after configuration changes.
+
+Use [Containerfile](Containerfile) with your normal OCI build pipeline. Install
+selected stdio MCP executables in that image too. The
+[Kubernetes example](deploy/kubernetes.yaml) shows two replicas, environment
+configuration and `emptyDir` scratch. It does not deploy PostgreSQL or change
+Sentry. The image recipe and Kubernetes deployment still require isolated
+acceptance testing; they have not been deployed by this work.
+
+## Install the Sentry shim
+
+Build and install **only the shim wheel** in Sentry's web environment:
+
+```sh
+uv build --project shim --wheel --out-dir dist
+```
+
+For a custom Sentry image, use the [sample Dockerfile](deploy/sentry/Dockerfile)
+and [image/configuration guide](deploy/sentry/README.md). Its `SENTRY_IMAGE` build
+argument accepts your existing image, preserving its additions and startup
+behavior. Only the shim is installed there; Stoopwatch remains a separate service.
+
+Follow the [shim configuration](shim/src/stoopwatch_sentry/README.md) for
+`INSTALLED_APPS`, `ROOT_URLCONF`, `STOOPWATCH_ENABLED`, `STOOPWATCH_URL`, viewer
+propagation and SCM Git enablement. The backend and shim are separate wheels
+because their dependency environments differ. Do not install the backend wheel
+in Sentry. The shim appends routes and owns its assets; it neither monkey-patches
+Sentry classes nor enables global hosted mode.
+
+Sentry retains OAuth/provider tokens, refresh and repository associations.
+Stoopwatch uses stock SCM RPC and Git endpoints for registered repositories and
+a fetch-only shim relay for submodule/skill dependencies. Integration credentials
+and signing keys are kept out of agent tools. Current issue access, AI opt-outs
+and repository association are rechecked; exports also reauthorize source access.
+Only the initiating user can continue or cancel a run.
+
+Use **Project repositories** on the shim page to link repositories already known
+to the organization's integrations. `use_linked_repositories: true` enables them
+without another mapping. Set it to false to require explicit repository IDs in
+backend configuration. Unavailable repositories are collection warnings; Hunch
+can still produce an issue-only brief identifying missing source context.
+
+## Project context, MCP and skills
+
+Repository entries can override the source branch and suggest verification
+commands for the receiving agent:
+
+```json
+{
+  "repository_id": 123,
+  "branch": "main",
+  "verification_commands": ["pytest -q"]
+}
+```
+
+These command strings are advisory context. Hunch does not execute them.
+
+Define MCP servers globally and select their names per project:
+
+```json
+{
+  "name": "documentation",
+  "transport": "stdio",
+  "command": ["/opt/tools/documentation-mcp"],
+  "read_only": true,
+  "stages": ["investigate", "refine"],
+  "tools": ["search", "read"],
+  "environment": {},
+  "secrets": {"DOCS_TOKEN":{"kind":"env","name":"DOCS_TOKEN"}}
+}
+```
+
+HTTP MCP uses `transport: "http"`, `url` and optional secret-reference `headers`.
+Every Hunch MCP server must explicitly be `read_only`. This is an operator
+assertion, not a sandbox or a guarantee from MCP annotations. Tool allowlists and
+stage selection are enforced. Only configure trusted read-only tools; processes
+share the pod's OS user and network access. Static headers/environment provide
+MCP authentication; interactive MCP OAuth enrollment is not implemented.
+
+Hunch automatically detects each repository's **`skills-lock.json`**, including
+v1/v2 integrity checks and supporting files. Git, local, npm and well-known sources
+are supported; npm archives are read without running an installer or package
+scripts. Skills are verified and checkpointed across refinements. Individual
+failures are exposed instead of silently omitting context. Skill instructions do
+not grant tools or additional authority. Skill selection is versioned in the
+repository lock file; the shim UI manages repository links.
+
+## Briefs and storage
+
+`hunch.md` contains issue identity, observed behavior and impact, repository commit
+and submodule pins, evidence references, diagnosis/confidence, alternatives,
+proposed changes, reproduction guidance, verification commands, acceptance criteria
+and open questions. Missing evidence produces a `needs_context` report. Source
+metadata is supplied by the runtime; the model supplies the public findings.
+A previous completed brief remains downloadable while refinement is unfinished.
+
+Checkouts are shallow and recursive. Symlinks, Git modes and submodule commits
+survive snapshots and restoration. Reads can follow links inside the authorized
+workspace; escaping links are preserved but cannot expose unrelated pod files.
+There is no application-imposed file-count, file-size, repository-size or Git
+transfer cap. Windowed reads stream file data and hashes; paged listings retain only the
+requested entries. Omitted window lengths request the full result, which still
+needs to fit the model context and process memory.
+
+Set the scratch path in the same JSON configuration used by the pod, for example:
+
+```json
+{"work_root":"/scratch/stoopwatch"}
+```
+
+Mount storage with sufficient free space at `/scratch`; the service account must
+be able to write there. Clones, archive transfer files, Git request spools, agent
+homes and child-process `TMPDIR` use this location. Allow space for source/Git
+data plus a compressed archive transfer per active command, and multiply by
+worker concurrency. A PVC is optional; if shared across replicas, its access mode
+must support their placement.
+
+`work_root` is a configurable absolute scratch parent. Per-stage directories are
+removed on normal completion/cancellation and reconstructed from PostgreSQL when
+needed. A forced kill or OOM can leave abandoned scratch until pod deletion or
+operator cleanup; `emptyDir` survives container restarts within the same pod. **Scratch needs no PVC. PostgreSQL
+requires persistence and backups.** Checkpoints contain private source, skill
+snapshots and model history and can be large; provision database storage and I/O
+accordingly. Archives stream between scratch and chunked PostgreSQL storage, so
+a repository is not forced into one database value or one in-memory archive.
+Source/skills/evidence are archived once per stage; subsequent agent checkpoints
+store only changing agent state. State polling reads references, not archive
+contents. Superseded or unattached snapshots are removed when commands advance
+or terminate; snapshots referenced by historical commands remain. Historical runs
+are not automatically deleted in this version.
+
+## Operations
+
+Useful JSON lifecycle/error messages go to **STDOUT**: queued, started, completed,
+failed, cancellation and lease expiry. Completion includes duration, model/tool
+calls and token usage. Safe model failures retain HTTP status, finish reason and
+exception classification. Logs omit prompts, source, event bodies and credentials;
+there are no successful per-tool or per-token info messages.
+
+Optional Sentry error reporting:
+
+```json
+{"error_dsn":{"kind":"env","name":"STOOPWATCH_ERROR_DSN"},"environment":"production","release":"your-release"}
+```
+
+Use a separate error project. Reporting uses sanitized classifications, IDs and
+application frame locations; automatic SDK request capture is disabled.
+
+```sh
+stoopwatch inspect --organization 1 --project 2 --group 3 --run 4 --user 5
+stoopwatch export --organization 1 --project 2 --group 3 --run 4 --user 5 --output hunch.md
+```
+
+Both operator commands recheck current Sentry permissions. Export refuses to
+overwrite an existing file; omit `--output` to write Markdown to stdout.
+Argument errors print usage without reporting to Sentry. Interrupted read-only
+commands fail and can be retried explicitly with a new request; billable model
+requests are not automatically replayed after a lost worker lease. Use the page's
+**Retry failed investigation/refinement** action; there is no retry CLI command.
+
+## Verification and adoption
+
+See [acceptance evidence](ACCEPTANCE.md), [architecture](IMPLEMENTATION.md) and
+[agent runtime](AGENT_RUNTIME.md). Local PostgreSQL/Git/HTTP/Django fixtures and
+live model tests do not establish installed-Sentry or Kubernetes acceptance.
+
+This separate project uses its own `stoopwatch` PostgreSQL schema. It does not
+migrate or read the earlier TypeScript application's runs. First validate an
+isolated Sentry installation, including login/CSRF, viewer propagation and real
+GitLab repository/submodule access, before planning any production cutover.

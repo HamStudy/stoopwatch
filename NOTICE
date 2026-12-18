@@ -1,0 +1,12 @@
+Stoopwatch
+Copyright 2026 Stoopwatch contributors
+
+The independently authored backend is licensed under Apache-2.0. See LICENSE.
+
+Sentry is a separate upstream project. This repository contains an integration
+shim and protocol test fixtures, not Sentry's private Seer implementation.
+Sentry and its SCM package retain their upstream license and notices:
+https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/LICENSE.md
+
+Third-party dependency and product names identify compatibility, not endorsement.
+Python, Git, ICU and operating-system packages retain their own notices.

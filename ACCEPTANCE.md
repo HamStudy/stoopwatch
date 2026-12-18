@@ -1,0 +1,119 @@
+# Stoopwatch acceptance evidence
+
+Recorded **2026-12-18**. No existing Sentry deployment, Kubernetes workload or
+GitLab project was changed. No Docker daemon, container build or VM was started.
+PostgreSQL tests used a disposable native localhost process and isolated databases.
+
+## Automated verification
+
+**260 Python tests passed, zero skipped**, plus **4 JavaScript UI tests**.
+Ruff, Python compilation, JavaScript syntax and Git whitespace checks passed.
+Both wheels built; the shim wheel contains its page assets, no backend package,
+and no dependency declarations that could upgrade Sentry's environment. The image
+recipe/configuration snippet received static checks only.
+
+Coverage includes:
+
+- Actual PydanticAI OpenAI Chat/Responses and Anthropic loops, read-only MCP,
+  configurable report correction, validated citations, GLM failure reasons,
+  cancellation, safe diagnostics and no hidden 50-request limit.
+- PostgreSQL request deduplication, actor/scope binding, revisions, explicit
+  retries, concurrent claims, cancellation and lease fencing.
+- Chunked snapshots with ordered chunks, length/hash validation, cross-run
+  rejection, cleanup, and metadata reads that do not load archive data.
+- Four concurrent paused snapshot uploads with successful heartbeat and state
+  operations; transfer cancellation rolls back uncommitted chunks.
+- Investigate → refine → refine across process/store reconstruction, with one
+  immutable source/skills/evidence archive per stage and separate agent state.
+- Real recursive Git checkouts, nested and repeated submodules, symlinks, native
+  SCM grant verification, fresh grants after spooling, and fetch-only transport.
+- Skills-lock v1/v2 integrity, supporting files, Git/local/npm/well-known sources,
+  and reuse of verified skills after their upstream source changes.
+- Real Django/DRF requests through the shim with explicit native Sentry boundaries:
+  session/CSRF, current access, repository linking, safe preview and authenticated
+  Markdown downloads. Four JavaScript behavior tests cover page actions.
+
+The independent review identified cancellation during threaded archive restoration
+and database-pool starvation during concurrent transfers. Both were fixed and have
+regressions. Review also consolidated stage definitions and clarified provenance.
+The final targeted recheck found no remaining blocking issue; this is a review
+result, not proof that the software has no defects.
+
+## Large source and storage checks
+
+A real Git fixture contains **2,201 files**, **39,970,090 source bytes** and a
+**3,900,000-byte** file. It clones, snapshots and restores under a selected scratch
+path, preserving contents and cleaning up normally. Separate recursive fixtures
+verify pinned nested submodules and symlinks across restoration.
+
+An explicit real-PostgreSQL check stored and restored **1,073,807,361 bytes** in
+**129 chunks**, verifying the complete SHA-256. This exceeds the former single
+PostgreSQL-value boundary. Its files and database were removed afterward. It
+validates the storage path with a synthetic archive; it is not a performance
+benchmark of a production monorepo.
+
+Tool-level memory regressions exercise 32 MiB files and a generated 100,000-entry
+directory stream. Small requested windows retain under 4 MiB of traced Python
+allocations while preserving total lengths and hashes. Omitted window lengths
+still request the complete output; the SDK's active model conversation also
+remains in memory.
+
+## Live model
+
+The existing **Z.ai Coding Plan** account and **`glm-5.3-flash`** completed:
+
+- Tool admission: **2 model calls, 1 tool call** with a random local-file value.
+- Hunch investigation: **4 model calls, 3 tool calls**, producing a validated
+  report and Markdown handoff from a **64,072-byte** disposable source file.
+  Source remained unchanged; the report includes observed evidence, a proposed
+  fix and acceptance criteria. No verification command was executed.
+
+The first investigation exposed unsupported citation IDs. Citation checks now
+return corrective feedback inside the tool loop; exhausted correction attempts
+fail as `invalid_report`. The corrected live run passed. Credentials came from
+an existing ignored local reference and were not committed or logged.
+
+Model capacities came from models.dev's `zai-coding-plan` metadata: context
+1,000,000 and output 131,072. These are observed catalog values, not application
+defaults. Fixture/local tests do not call live Sentry or SCM services.
+
+## Reproduce
+
+Install the dependencies described in [README.md](README.md). Provide a PostgreSQL
+role allowed to create disposable databases and a base database ending in `_test`:
+
+```sh
+export STOOPWATCH_TEST_DATABASE_URL='postgresql://USER:PASSWORD@HOST:PORT/stoopwatch_test'
+uv run --no-sync pytest -q tests
+uv run --no-sync ruff check .
+node --test tests/test_shim_page.mjs
+```
+
+Without the database variable, PostgreSQL tests skip; that is incomplete
+acceptance. Node is a development-test dependency only.
+
+The optional large-snapshot check uses approximately 2 GiB of temporary files and
+removes its test database/files:
+
+```sh
+uv run --no-sync python tests/large_snapshot.py
+```
+
+Live checks are explicit and billable:
+
+```sh
+uv run --no-sync stoopwatch --config config.local.json probe-model --profile zai-coding
+uv run --no-sync python tests/live_hunch.py --config config.local.json --profile zai-coding --output hunch.md
+```
+
+## Deployment validation still needed
+
+- Pristine installed Sentry's middleware, SSO, viewer-context propagation and
+  navigation. Django boundary tests are not installed-Sentry acceptance.
+- Real GitLab/GitHub integration refresh and streamed repository/submodule access
+  through the new shim in an installed Sentry instance.
+- Building and running the service image and custom Sentry image, then validating
+  the Kubernetes deployment. The supplied recipes/manifests were not deployed.
+- Any production cutover or migration from the earlier TypeScript implementation.
+  Stoopwatch intentionally uses a separate PostgreSQL schema and does not migrate
+  existing runs automatically.

@@ -1,0 +1,54 @@
+# Supply your built image, ConfigMap and Secret before applying. This example
+# creates no database, integration credentials, extra runner or execution pod.
+# For large source trees, mount a suitably sized disk volume at /scratch and set
+# work_root to /scratch/stoopwatch in the JSON configuration. Keep /tmp writable
+# for runtime dependencies. A scratch PVC is optional; PostgreSQL is persistent.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stoopwatch
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: stoopwatch}
+  template:
+    metadata:
+      labels: {app: stoopwatch}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: stoopwatch
+          image: YOUR_REGISTRY/stoopwatch:YOUR_VERIFIED_TAG
+          ports: [{name: http, containerPort: 3000}]
+          env:
+            - name: STOOPWATCH_CONFIG_JSON
+              valueFrom:
+                configMapKeyRef: {name: stoopwatch, key: config.json}
+          envFrom:
+            - secretRef: {name: stoopwatch}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+          livenessProbe:
+            httpGet: {path: /health/live, port: http}
+      volumes:
+        - name: scratch
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stoopwatch
+spec:
+  selector: {app: stoopwatch}
+  ports: [{name: http, port: 3000, targetPort: http}]
