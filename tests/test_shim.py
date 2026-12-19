@@ -26,11 +26,11 @@ if not settings.configured:
 
 from django.test import Client  # noqa: E402
 from rest_framework.authentication import BaseAuthentication, SessionAuthentication  # noqa: E402
-from rest_framework.exceptions import NotFound, ParseError, PermissionDenied  # noqa: E402
+from rest_framework.exceptions import NotFound, PermissionDenied  # noqa: E402
 from rest_framework.permissions import BasePermission  # noqa: E402
 from rest_framework.response import Response  # noqa: E402
 from rest_framework.views import APIView  # noqa: E402
-from stoopwatch_sentry.security import request_payload  # noqa: E402
+from stoopwatch_sentry.native_views import build_native_urlpatterns  # noqa: E402
 from stoopwatch_sentry.views import build_repository_urlpatterns, build_urlpatterns  # noqa: E402
 
 
@@ -112,8 +112,15 @@ class RepositoryItemBoundary(RepositoryListBoundary):
         return Response(status=204)
 
 
+class OrganizationSetupBoundary(APIView):
+    def get(self, request, organization):
+        return Response({"billing": {"hasAutofixQuota": True, "hasScannerQuota": True},
+                         "hasFreeAutofixAccess": False})
+
+
 class HostBoundary:
     group_endpoint = GroupBoundary
+    organization_seer_setup_endpoint = OrganizationSetupBoundary
     group_permission = GroupPermissionBoundary
     viewer_authentication = ViewerBoundary
     decorate = staticmethod(lambda cls: cls)
@@ -130,10 +137,12 @@ class HostBoundary:
         self.read = True
         self.project_write = True
         self.linked = True
-        self.backend = {"run_id": 19, "command_id": str(uuid4()), "revision": 1}
+        self.backend = {"ready": True, "enabled": True, "model_configured": True, "credentials_configured": True, "problems": []}
+        self.native_run_matches = True
+        self.run_write = True
 
-    def authorize(self, request, group):
-        if not self.ai or not self.read:
+    def authorize(self, request, group, *, write=False, require_ai=True):
+        if not self.ai or not self.read or (write and not self.run_write):
             raise PermissionDenied("Policy refused")
         self.calls.append(("authorize",))
 
@@ -141,7 +150,26 @@ class HostBoundary:
         if not self.ai:
             raise PermissionDenied("AI features are disabled")
 
-    def proxy(self, action, payload):
+    def can_write_issue(self, request, group):
+        return self.run_write
+
+    def native_mirror_ready(self, group, run_id, run_uuid):
+        self.calls.append(("native_mirror", group.id, run_id, run_uuid))
+        return self.native_run_matches
+
+    def native_setup_details(self, request, group):
+        return {"integration": {"ok": self.linked, "reason": None if self.linked else "integration_missing"},
+                "seerReposLinked": self.linked, "billing": {"hasAutofixQuota": True},
+                "setupAcknowledgement": {"orgHasAcknowledged": True, "userHasAcknowledged": True},
+                "autofixEnabled": False}
+
+    def authorize_native_run(self, request, group, run_id, *, write=False):
+        if not self.native_run_matches:
+            raise NotFound("Investigation belongs to another issue")
+        if write and not self.run_write:
+            raise PermissionDenied("Investigation write scope missing")
+
+    def proxy_native(self, action, payload):
         self.calls.append((action, payload))
         return self.backend, 200
 
@@ -157,9 +185,9 @@ class HostBoundary:
 
 host = HostBoundary()
 host.reset()
-urlpatterns = [*build_urlpatterns(host), *build_repository_urlpatterns(host)]
+urlpatterns = [*build_native_urlpatterns(host), *build_urlpatterns(host), *build_repository_urlpatterns(host)]
 API = "/api/0/organizations/4512603652161536/issues/12/stoopwatch/"
-PAGE = "/stoopwatch/4512603652161536/12/"
+PAGE = "/api/0/organizations/4512603652161536/issues/12/autofix/setup/"
 REPOSITORIES = "/api/0/projects/4512603652161536/4/stoopwatch/repositories/"
 
 
@@ -178,62 +206,14 @@ def post(client, csrf, action, **data):
     return client.post(API + action + "/", json.dumps(data), content_type="application/json", HTTP_X_CSRFTOKEN=csrf)
 
 
-def test_authenticated_page_escapes_issue_data_and_uses_external_assets():
-    client, _ = browser()
-    response = client.get(PAGE)
-    assert b"<script>alert" not in response.content
-    assert b"&lt;script&gt;" in response.content
-    assert response["Cache-Control"] == "private, no-store"
-    assert client.get("/stoopwatch/assets/page.js").status_code == 200
-    assert client.get(PAGE, HTTP_X_ANONYMOUS="1").status_code == 403
-    assert client.get(PAGE.replace("/12/", "/99/")).status_code == 404
 
 
-def test_start_requires_csrf_and_owns_scope_not_client_input():
-    client, csrf = browser()
-    body = {"request_id": str(uuid4()), "instruction": "investigate"}
-    assert post(client, "", "start", **body).status_code == 403
-    assert post(client, csrf, "start", **body, scope={"organization_id": 1}).status_code == 400
-    assert post(client, csrf, "start", **body).status_code == 200
-    action, payload = host.calls[-1]
-    assert action == "start"
-    assert payload["scope"] == {"organization_id": 4512603652161536, "project_id": 4, "group_id": 12}
-    assert payload["stage"] == "investigate"
-    assert payload["capability"] == "hunch"
-    assert "principal" not in payload
 
 
-@pytest.mark.parametrize("action,stage", [("continue", "investigate"), ("continue", "refine"), ("cancel", None)])
-def test_stage_and_cancel_contracts(action, stage):
-    client, csrf = browser()
-    body = {"request_id": str(uuid4()), "run_id": "19", "expected_revision": 1}
-    if stage:
-        body["stage"] = stage
-    assert post(client, csrf, action, **body).status_code == 200
-    assert host.calls[-1][1]["run_id"] == 19
-    assert host.calls[-2] == ("authorize",)
 
 
-def test_revoked_access_opt_out_and_read_scope_block_dispatch():
-    client, csrf = browser()
-    for field in ("access", "ai", "read"):
-        setattr(host, field, False)
-        host.calls.clear()
-        response = post(client, csrf, "continue", request_id=str(uuid4()), run_id=19,
-                        expected_revision=1, capability="hunch", stage="refine")
-        assert response.status_code == 403
-        assert not any(item[0] == "continue" for item in host.calls)
-        setattr(host, field, True)
 
 
-def test_state_is_read_only_and_preserves_stage_outputs():
-    client, csrf = browser()
-    host.backend = {"run": {"id": 19, "scope": {}, "revision": 3, "status": "completed",
-                            "artifacts": {"investigate": {"brief": {"content": "# Observed cause"}}}, "commands": []}}
-    response = post(client, csrf, "state", run_id="19")
-    assert response.status_code == 200
-    assert response.json()["run"]["artifacts"]["investigate"]["brief"]["content"] == "# Observed cause"
-    assert host.calls[-2] == ("authorize",)
 
 
 def signed_bridge(data):
@@ -296,12 +276,6 @@ def test_repository_write_permission_and_opt_out_are_current():
         setattr(host, field, True)
 
 
-@pytest.mark.parametrize("data", [{"request_id": "bad"}, {"request_id": str(uuid4()), "stage": "publish"},
-                                  {"request_id": str(uuid4()), "run_id": 10},
-                                  {"request_id": str(uuid4()), "instruction": {"secret": "bad"}}])
-def test_start_contract_rejects_malformed_requests(data):
-    with pytest.raises(ParseError):
-        request_payload("start", data, host.group)
 
 
 def test_composition_does_not_patch_native_modules_or_select_hosted_mode():
@@ -327,8 +301,8 @@ def test_brief_download_is_server_owned_and_rechecks_access():
     assert response["Content-Disposition"] == 'attachment; filename="hunch.md"'
     assert response["Cache-Control"] == "private, no-store"
     assert response["X-Content-Type-Options"] == "nosniff"
-    assert host.calls[-1] == ("brief", {"run_id": 19, "scope": {
-        "organization_id": 4512603652161536, "project_id": 4, "group_id": 12}})
+    assert host.calls[-1] == ("brief", {"run_id": 19,
+        "organization_id": 4512603652161536, "project_id": 4, "group_id": 12})
     for field in ("access", "ai", "read"):
         setattr(host, field, False)
         host.calls.clear()
@@ -341,28 +315,88 @@ def test_brief_download_is_server_owned_and_rechecks_access():
 
 def test_brief_errors_stay_json_and_invalid_artifacts_fail_safely(monkeypatch):
     client, csrf = browser()
-    monkeypatch.setattr(host, "proxy", lambda action, payload: ({"error": "conflict", "message": "No brief yet"}, 409))
+    monkeypatch.setattr(host, "proxy_native", lambda action, payload: ({"error": "conflict", "message": "No brief yet"}, 409))
     response = post(client, csrf, "brief", run_id=19)
     assert response.status_code == 409
     assert response.json()["message"] == "No brief yet"
     assert "Content-Disposition" not in response
-    monkeypatch.setattr(host, "proxy", lambda action, payload: ({"content": {"secret": "private"}}, 200))
+    monkeypatch.setattr(host, "proxy_native", lambda action, payload: ({"content": {"secret": "private"}}, 200))
     response = post(client, csrf, "brief", run_id=19)
     assert response.status_code == 500
     assert response.json()["error"] == "operation_failed"
     assert b"private" not in response.content
 
 
-@pytest.mark.parametrize("stage", ["root_cause", "solution", "code_changes", "publish", "feedback"])
-def test_removed_repair_stages_cannot_be_dispatched(stage):
-    client, csrf = browser()
-    response = post(client, csrf, "continue", request_id=str(uuid4()), run_id=19,
-                    expected_revision=1, capability="hunch", stage=stage)
-    assert response.status_code == 400
-    assert not any(item[0] == "continue" for item in host.calls)
 
 
-def test_hunch_page_cannot_dispatch_another_capability():
+
+
+def test_native_setup_is_truthful_and_does_not_require_source_for_investigation():
+    client, _ = browser()
+    host.linked = False
+    response = client.get(PAGE)
+    assert response.status_code == 200
+    data = response.json()
+    assert not data['integration']['ok'] and not data['seerReposLinked']
+    assert data['stoopwatch']['ready']
+    assert data['stoopwatch']['name'] == 'Hunch'
+    assert data['stoopwatch']['settings_url'].endswith('/projects/4/settings/?popup=1')
+    host.backend = {'ready': False, 'enabled': False, 'problems': [{'code': 'project_disabled', 'message': 'Enable Hunch for this project.'}]}
+    data = client.get(PAGE).json()
+    assert not data['stoopwatch']['ready']
+    assert data['stoopwatch']['problems'][0]['code'] == 'project_disabled'
+    assert data['billing']['hasAutofixQuota']  # Native quota, not a readiness workaround.
+    for field in ('access', 'ai', 'read'):
+        setattr(host, field, False)
+        assert client.get(PAGE).status_code == 403
+        setattr(host, field, True)
+
+
+def test_native_cancel_uses_real_run_binding_write_permissions_and_csrf():
     client, csrf = browser()
-    assert post(client, csrf, "start", request_id=str(uuid4()), capability="other", stage="investigate").status_code == 400
-    assert not any(item[0] == "start" for item in host.calls)
+    payload = {'run_id': 19, 'request_id': str(uuid4()), 'expected_revision': 3}
+    assert post(client, '', 'cancel', **payload).status_code == 403
+    assert post(client, csrf, 'cancel', **payload, organization_id=99).status_code == 400
+    assert post(client, csrf, 'cancel', **{**payload, 'expected_revision': True}).status_code == 400
+    assert post(client, csrf, 'cancel', **payload).status_code == 200
+    assert host.calls[-1] == ('update', {'organization_id': 4512603652161536, 'project_id': 4, 'group_id': 12,
+        'run_id': 19, 'payload': {'type': 'stop', 'request_id': payload['request_id'], 'expected_revision': 3}})
+    host.run_write = False
+    assert post(client, csrf, 'cancel', **payload).status_code == 403
+    host.run_write = True
+    host.native_run_matches = False
+    assert post(client, csrf, 'cancel', **payload).status_code == 404
+    assert post(client, csrf, 'brief', run_id=19).status_code == 404
+
+
+def test_standalone_issue_ui_and_duplicate_workflow_api_are_removed():
+    client, csrf = browser()
+    for path in ['/stoopwatch/4512603652161536/12/', '/stoopwatch/assets/page.js', '/stoopwatch/assets/page.css']:
+        assert client.get(path).status_code == 404
+    for action in ('start', 'continue', 'state'):
+        assert post(client, csrf, action, request_id=str(uuid4())).status_code == 404
+    assert client.get('/stoopwatch/assets/settings.js').status_code == 200
+
+
+def test_bridge_authorization_reports_current_write_scope_without_granting_it():
+    client = Client()
+    body, headers = signed_bridge({'operation': 'authorize'})
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).json()['can_write']
+    host.run_write = False
+    assert not client.post(API + 'bridge/', body, content_type='application/json', **headers).json()['can_write']
+    body, headers = signed_bridge({'operation': 'authorize', 'write': True})
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).status_code == 403
+    body, headers = signed_bridge({'operation': 'authorize', 'write': 'true'})
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).status_code == 400
+
+
+def test_bridge_callback_barrier_checks_native_mirror_scope_and_identity():
+    client = Client()
+    run_uuid = str(uuid4())
+    body, headers = signed_bridge({'operation': 'native_mirror', 'run_id': 19, 'run_uuid': run_uuid})
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).json() == {'ready': True}
+    assert host.calls[-1] == ('native_mirror', 12, 19, run_uuid)
+    host.native_run_matches = False
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).json() == {'ready': False}
+    body, headers = signed_bridge({'operation': 'native_mirror', 'run_id': 19, 'run_uuid': 'bad'})
+    assert client.post(API + 'bridge/', body, content_type='application/json', **headers).status_code == 400

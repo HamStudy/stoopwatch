@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 
-from .security import integer, json_bytes, scope_for
+from .security import integer, json_bytes
 
 logger = logging.getLogger("stoopwatch.shim")
 
@@ -24,6 +24,7 @@ class SentryHost:
         from sentry.api.bases.organization import OrganizationEndpoint, OrganizationPermission
         from sentry.api.bases.project import ProjectEndpoint, ProjectSettingPermission
         from sentry.issues.endpoints.bases.group import GroupEndpoint, GroupPermission
+        from sentry.seer.endpoints.organization_seer_setup_check import OrganizationSeerSetupCheckEndpoint
         from sentry.seer.endpoints.project_seer_repos import ProjectSeerRepoEndpoint, ProjectSeerReposEndpoint
 
         self.group_endpoint = GroupEndpoint
@@ -37,17 +38,18 @@ class SentryHost:
         self.organization_endpoint = OrganizationEndpoint
         self.organization_permission = OrganizationPermission
         self.session_authentication = SessionNoAuthTokenAuthentication
+        self.organization_seer_setup_endpoint = OrganizationSeerSetupCheckEndpoint
 
     def authorize_project(self, request, project):
         self._authorize_actor(request, project.organization, project.organization_id, project.id)
 
-    def _authorize_actor(self, request, organization, organization_id, project_id=None):
+    def _authorize_actor(self, request, organization, organization_id, project_id=None, *, require_ai=True):
         from sentry.auth.principal import acting_user_id
         from sentry.viewer_context import ActorType, get_acting_user_id, viewer_context_from_header
 
         if not getattr(settings, "STOOPWATCH_ENABLED", False):
             raise NotFound("Stoopwatch is not enabled")
-        if organization.get_option("sentry:hide_ai_features"):
+        if require_ai and organization.get_option("sentry:hide_ai_features"):
             raise PermissionDenied("AI features are disabled for this organization")
         user_id = acting_user_id(request.user)
         if user_id is None:
@@ -64,10 +66,16 @@ class SentryHost:
             if project_id is not None and context.project_id is not None and context.project_id != project_id:
                 raise PermissionDenied("Viewer context project does not match")
 
-    def authorize(self, request, group):
-        self._authorize_actor(request, group.organization, group.project.organization_id, group.project_id)
+    def authorize(self, request, group, *, write=False, require_ai=True):
+        self._authorize_actor(request, group.organization, group.project.organization_id, group.project_id,
+                              require_ai=require_ai)
         if not request.access.has_any_project_scope(group.project, ["event:read", "event:write", "event:admin"]):
             raise PermissionDenied("The required project read scope is missing")
+        if write and not self.can_write_issue(request, group):
+            raise PermissionDenied("The required investigation write scope is missing")
+
+    def can_write_issue(self, request, group):
+        return request.access.has_any_project_scope(group.project, ["event:write", "event:admin", "seer:write"])
 
     def can_edit_project(self, request, project):
         return request.access.has_any_project_scope(project, ["project:write", "project:admin"])
@@ -87,8 +95,32 @@ class SentryHost:
         if not any(request.access.has_scope(scope) for scope in scopes):
             raise PermissionDenied("The required organization settings scope is missing")
 
-    def proxy(self, action, payload):
-        return self._proxy(f"/api/runs/{action}", action, payload)
+    def authorize_native_run(self, request, group, run_id, *, write=False):
+        from sentry.seer.autofix.feature.dispatch import require_autofix_run_for_group
+        from sentry.seer.models import SeerPermissionError
+
+        if write and not self.can_write_issue(request, group):
+            raise PermissionDenied("The required investigation write scope is missing")
+        try:
+            require_autofix_run_for_group(group, run_id)
+        except SeerPermissionError:
+            raise NotFound("The investigation does not belong to this issue") from None
+
+    def native_mirror_ready(self, group, run_id, run_uuid):
+        from sentry.seer.models.run import SeerAgentRun
+        return SeerAgentRun.objects.filter(
+            run__organization_id=group.project.organization_id, run__uuid=run_uuid,
+            run__seer_run_state_id=run_id, group_id=group.id, project_id=group.project_id,
+        ).exists()
+
+    def native_setup_details(self, request, group):
+        from sentry.seer.endpoints.group_autofix_setup_check import GroupAutofixSetupCheck
+        return GroupAutofixSetupCheck().get(request, group).data
+
+    def proxy_native(self, action, payload):
+        paths = {"setup": "/v1/automation/agent/setup", "brief": "/v1/automation/explorer/brief",
+                 "update": "/v1/automation/explorer/update"}
+        return self._proxy(paths[action], action, payload)
 
     def proxy_settings(self, action, payload, *, timeout=None):
         return self._proxy(f"/api/settings/{action}", action, payload, timeout=timeout)
@@ -126,8 +158,6 @@ class SentryHost:
         from sentry.seer.agent.tools import get_issue_details
         from sentry.seer.autofix.utils import read_preference_from_sentry_db
 
-        if operation == "authorize":
-            return {"scope": scope_for(group)}
         if operation == "issue":
             details = get_issue_details(organization_id=group.project.organization_id, issue_id=str(group.id))
             return {**(details.dict() if details is not None else {}),

@@ -72,11 +72,10 @@ def test_registry_rejects_unknown_options_authentication_and_credential_fields()
 
 def test_named_credentials_preserve_deployment_secret_references(monkeypatch):
     monkeypatch.setenv("TEST_PROVIDER_KEY", "explicit-secret")
-    legacy = ModelProfile(provider="openai", model="m", api_key={"kind": "env", "name": "TEST_PROVIDER_KEY"})
     named = ModelProfile(provider="openai", model="m", credentials={"api_key": {"kind": "env", "name": "TEST_PROVIDER_KEY"}})
-    assert resolve_profile_credentials(legacy) == resolve_profile_credentials(named) == {"api_key": "explicit-secret"}
-    with pytest.raises(StoopwatchError):
-        resolve_profile_credentials(legacy.model_copy(update={"credentials": named.credentials}))
+    assert resolve_profile_credentials(named) == {"api_key": "explicit-secret"}
+    with pytest.raises(ValueError):
+        ModelProfile(provider="openai", model="m", api_key={"kind": "env", "name": "TEST_PROVIDER_KEY"})
 
 
 @pytest.mark.parametrize("raw", ["STOP", "COMPLETE", "end_turn"])
@@ -125,7 +124,6 @@ async def test_native_sdk_tool_round_trip_and_usage(tmp_path, endpoint, provider
     if provider == "bedrock":
         model.update(auth_mode="aws_keys", provider_options={"region_name": "us-east-1"},
                      credentials={"aws_access_key_id": "fixture", "aws_secret_access_key": "fixture"})
-        model.pop("api_key")
     elif provider == "azure":
         model["provider_options"] = {"api_version": "2025-01-01-preview"}
     if provider == "openrouter":
@@ -293,7 +291,7 @@ async def test_cli_probe_exposes_and_forwards_diagnostic_limits(tmp_path, monkey
     from stoopwatch import cli
     captured = {}
     profile = ModelProfile(provider="openai", model="fixture", timeout_seconds=120, max_iterations=6,
-        api_key={"kind": "env", "name": "PROBE_FIXTURE_KEY"}, context_window=128000, output_limit=16384)
+        credentials={"api_key": {"kind": "env", "name": "PROBE_FIXTURE_KEY"}}, context_window=128000, output_limit=16384)
     settings = SimpleNamespace(profiles={"fixture": profile}, catalog_url="https://unused", catalog_file=None,
                                work_root=tmp_path)
     monkeypatch.setenv("PROBE_FIXTURE_KEY", "fixture-key")

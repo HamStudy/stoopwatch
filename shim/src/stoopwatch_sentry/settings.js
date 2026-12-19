@@ -1,4 +1,4 @@
-import {ProfileDraft, ProjectDraft, SettingsApi, FormError, matching, fieldId, jsonObject, present, probePayload} from "./settings-model.js";
+import {ProfileDraft, ProjectDraft, SettingsApi, FormError, clone, matching, fieldId, jsonObject, present, probePayload, connectionNeedsAttention, projectDraftAfterSelection} from "./settings-model.js";
 
 const scalarFields = {model: "model", base_url: "base-url", api_mode: "api-mode", auth_mode: "auth-mode",
   catalog_provider: "catalog-provider-override", catalog_model: "catalog-model", context_window: "context-window",
@@ -13,6 +13,9 @@ export class SettingsPage {
     this.configuration = null; this.setup = null; this.profiles = []; this.draft = null; this.project = null;
     this.busy = false; this.catalog = null; this.catalogBusy = false; this.catalogSequence = 0; this.custom = false;
     this.invalidModelJSON = false; this.invalidProjectJSON = false; this.activeProbe = null;
+    this.repositories = {linked: [], available: [], loaded: false, busy: false, linkedReady: false, availableReady: false};
+    this.popup = new URL(win.location.href).searchParams.get("popup") === "1" && !!win.opener;
+    this.closingPopup = false; this.el("return-to-issue").hidden = !this.popup;
     this.on = (id, event, handler) => this.el(id).addEventListener(event, handler);
     this.bind();
   }
@@ -28,6 +31,7 @@ export class SettingsPage {
   get projectDirty() { return !!this.project?.dirty || this.invalidProjectJSON; }
   get canManage() { return this.configuration?.can_manage_profiles === true; }
   get canEdit() { return this.configuration?.can_edit_project === true; }
+  get needsProjectSelection() { return !!this.configuration && (!this.configuration.settings.enabled || !this.configuration.settings.profile); }
   guard(message, dirty) { return !dirty || this.win.confirm(message); }
   bind() {
     this.on("models-tab", "click", () => this.tab("models")); this.on("project-tab", "click", () => this.tab("project"));
@@ -35,6 +39,11 @@ export class SettingsPage {
       if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); const target = event.key === "Home" ? "models" : event.key === "End" ? "project" : current === "models" ? "project" : "models"; this.tab(target); this.el(`${target}-tab`).focus(); }
     });
     this.on("go-project", "click", () => this.tab("project")); this.on("go-models", "click", () => this.tab("models"));
+    this.on("return-to-issue", "click", () => this.closePopup());
+    this.on("refresh-repositories", "click", () => this.loadRepositories());
+    this.on("repository-search", "input", () => this.renderRepositories());
+    this.on("repository-picker", "change", () => this.repositoryPermissions());
+    this.on("link-repository", "click", () => this.linkRepository(this.el("repository-picker").value));
     this.on("reload", "click", () => { if (this.guard("Discard unsaved profile and project changes and reload saved settings?", this.modelDirty || this.projectDirty)) this.load(); });
     this.on("profile-search", "input", () => this.renderProfileList());
     this.on("profile-editor-select", "change", event => this.switchProfile(event.target.value));
@@ -59,6 +68,7 @@ export class SettingsPage {
     this.on("model-picker", "change", event => {
       const model = this.catalog?.models.find(item => this.modelKey(item) === event.target.value); if (!model) return;
       this.draft.selectModel(model);
+      this.renderProfileName();
       for (const key of ["model", "catalog_provider", "catalog_model", "context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
       this.clearErrors(); this.renderCapabilities(model); this.changed();
     });
@@ -71,6 +81,7 @@ export class SettingsPage {
       this.collectModel(); this.changed();
     });
     this.on("model-form", "submit", event => { event.preventDefault(); this.saveProfile(); });
+    this.on("save-and-use", "click", () => this.saveAndUse());
     this.on("discard-model", "click", () => { if (this.guard("Discard unsaved changes to this profile?", this.modelDirty)) this.openProfile(this.draft?.row?.name || ""); });
     this.on("delete-model", "click", () => this.deleteProfile());
     this.on("validate-model", "click", () => this.probe(false)); this.on("test-model", "click", () => this.probe(true));
@@ -85,13 +96,24 @@ export class SettingsPage {
     this.on("discard-project", "click", () => {
       if (this.guard("Discard unsaved project changes?", this.projectDirty)) { this.project = new ProjectDraft(this.configuration); this.invalidProjectJSON = false; this.renderProject(); this.permissions(); }
     });
-    this.win.addEventListener("beforeunload", event => { if (this.modelDirty || this.projectDirty || this.activeProbe) { event.preventDefault(); event.returnValue = ""; } });
+    this.win.addEventListener("beforeunload", event => { if (!this.closingPopup && (this.modelDirty || this.projectDirty || this.activeProbe || this.repositories.mutating)) { event.preventDefault(); event.returnValue = ""; } });
+  }
+  notifySaved(scope) {
+    if (!this.popup || !this.win.opener) return;
+    // This is a refresh notification only. Never send settings or credentials.
+    try { this.win.opener.postMessage({type: "stoopwatch:configuration-saved", scope}, this.win.location.origin); }
+    catch { /* A closed opener must not turn an acknowledged save into a failure. */ }
+  }
+  closePopup() {
+    if (!this.popup || this.busy || this.repositories?.mutating || !this.guard("Close settings and discard unsaved changes?", this.modelDirty || this.projectDirty)) return;
+    this.closingPopup = true; this.win.close();
   }
   tab(name) {
     for (const section of ["models", "project"]) {
       this.el(`${section}-tab`).setAttribute("aria-selected", String(section === name)); this.el(`${section}-tab`).tabIndex = section === name ? 0 : -1;
       this.el(`${section}-panel`).hidden = section !== name;
     }
+    if (name === "project" && this.configuration && !this.repositories.loaded) this.loadRepositories();
   }
   clearErrors() {
     this.pendingErrorFocus = null;
@@ -155,6 +177,7 @@ export class SettingsPage {
         this.status("Settings loaded. Model checks run only when you request them.");
       } else { this.setup = null; this.draft = null; this.renderProfileList(); this.showError(setup.reason); this.status("Project settings loaded. Model setup is unavailable; reload to retry."); }
     }, "Loading your configuration…");
+    if (this.configuration && !this.el("project-panel").hidden) await this.loadRepositories();
   }
   renderProfileList() {
     const select = this.el("profile-editor-select"), selected = this.draft?.row?.name || "";
@@ -172,8 +195,10 @@ export class SettingsPage {
     this.openProfile(name);
   }
   openProfile(name) {
-    this.draft = new ProfileDraft(this.setup.providers, this.profiles.find(row => row.name === name));
+    this.draft = new ProfileDraft(this.setup.providers, this.profiles.find(row => row.name === name), this.profiles.map(row => row.name));
     this.invalidModelJSON = false; this.custom = !!this.draft.profile.model && !this.draft.profile.catalog_model || this.draft.provider?.catalog_selection_sets_model === false;
+    this.el("profile-name-details").open = false;
+    this.el("capacity-details").open = !!(this.custom && this.draft.profile.model && !this.draft.profile.catalog_model || this.draft.profile.context_window || this.draft.profile.output_limit);
     this.catalog = null; this.el("provider-search").value = ""; this.el("model-search").value = "";
     this.clearErrors(); this.el("test-result").hidden = true; this.renderProfileList(); this.renderDraft(); this.fetchCatalog(); this.permissions();
   }
@@ -194,7 +219,7 @@ export class SettingsPage {
   }
   renderDraft() {
     const {profile, provider, row} = this.draft; this.renderProviders();
-    this.el("model-name").value = this.draft.name;
+    this.renderProfileName();
     this.el("model-source").textContent = row ? `${this.draft.deployment ? "Deployment profile · read only" : "Organization profile"} · revision ${row.revision}` : "New organization profile";
     this.el("editor-title").textContent = row?.name || "Connect a model";
     this.el("provider-help").textContent = provider?.unavailable_reason || provider?.description || "Provider unavailable. Choose a supported provider.";
@@ -203,11 +228,14 @@ export class SettingsPage {
     }
     this.el("api-mode-field").hidden = (provider?.api_modes.length || 0) < 2;
     this.el("auth-mode-field").hidden = (provider?.auth_modes.length || 0) < 2;
+    this.el("authentication-details").hidden = (provider?.auth_modes.length || 0) < 2;
+    this.el("authentication-details").open = profile.auth_mode !== provider?.auth_modes[0]?.id;
     for (const [key, id] of Object.entries(scalarFields)) this.el(id).value = profile[key] ?? "";
     this.el("endpoint-field").hidden = provider?.base_url_supported === false;
     this.el("endpoint-optional").textContent = provider?.base_url_required ? "required" : "optional override";
     this.el("endpoint-help").textContent = provider?.default_base_url ? `Provider default: ${provider.default_base_url}` : "Use the API base URL for this deployment. Credentials belong in the fields below.";
     this.el("reset-endpoint").disabled = !provider?.default_base_url;
+    this.el("connection-details").open = connectionNeedsAttention(profile, provider);
     this.el("custom-model-help").textContent = `${provider?.model_help || "The identifier sent to the provider."} For an unlisted model, supply its documented capacities below.`;
     const label = this.app.querySelector('label[for="model"]'); label.textContent = provider?.model_label || "Model ID";
     this.renderFields("provider-options", provider?.option_fields || [], profile.provider_options, "option", "profile.provider_options");
@@ -215,7 +243,14 @@ export class SettingsPage {
     const regular = new Set(provider?.setting_fields.map(field => field.name));
     this.el("model-settings").value = JSON.stringify(Object.fromEntries(Object.entries(profile.settings || {}).filter(([key]) => !regular.has(key))), null, 2);
     this.el("sdk-profile").value = JSON.stringify(profile.sdk_profile || {}, null, 2);
+    this.el("behavior-details").open = Object.keys(profile.settings || {}).length > 0 || Object.keys(profile.sdk_profile || {}).length > 0 ||
+      ["max_output_tokens", "max_iterations", "timeout_seconds"].some(key => present(profile[key])) ||
+      present(profile.output_validation_retries) && profile.output_validation_retries !== 2;
     this.renderCredentials(); this.setCustom(this.custom, false); this.renderCapabilities(null);
+  }
+  renderProfileName() {
+    this.el("model-name").value = this.draft.name;
+    this.el("profile-name-preview").textContent = this.draft.name || "chosen automatically";
   }
   renderFields(containerId, fields, values, prefix, pathPrefix) {
     const container = this.el(containerId); container.replaceChildren();
@@ -338,6 +373,7 @@ export class SettingsPage {
       }
     }
     for (const field of this.draft.auth?.fields || []) this.draft.setCredential(field.name, this.el(`credential-${field.name}`).value);
+    this.draft.suggestName(this.profiles.map(row => row.name)); this.renderProfileName();
   }
   changed() { this.el("test-result").hidden = true; this.permissions(); }
   profileOptions(id, selected, placeholder) {
@@ -358,6 +394,75 @@ export class SettingsPage {
     if (!this.configuration.mcp_servers?.length) container.append(this.node("p", "No MCP servers are configured by this deployment.", {class: "empty-state"}));
     this.el("project-source").textContent = `${this.configuration.source} settings · revision ${this.configuration.revision}`;
   }
+  async loadRepositories() {
+    const state = this.repositories;
+    if (state.busy) return;
+    state.busy = true; this.repositoryPermissions();
+    this.el("repository-error").hidden = true; this.el("repository-status").textContent = "Loading linked and available repositories…";
+    try {
+      const results = await Promise.allSettled([
+        this.api.list(this.app.dataset.repositories, this.win.location.origin),
+        this.api.list(this.app.dataset.availableRepositories, this.win.location.origin),
+      ]);
+      const errors = [];
+      for (const [index, key] of ["linked", "available"].entries()) {
+        state[`${key}Ready`] = results[index].status === "fulfilled";
+        if (state[`${key}Ready`]) state[key] = results[index].value;
+        else errors.push(`${key === "linked" ? "Linked" : "Organization"} repositories: ${results[index].reason.message}`);
+      }
+      state.loaded = true;
+      this.el("repository-error").textContent = errors.join(" "); this.el("repository-error").hidden = !errors.length;
+      this.el("repository-status").textContent = errors.length ? "Repository loading was incomplete. Refresh to retry; existing project edits are unchanged." : `${state.linked.length} ${state.linked.length === 1 ? "repository linked" : "repositories linked"}.`;
+    } finally { state.busy = false; this.renderRepositories(); }
+  }
+  renderRepositories() {
+    const state = this.repositories, list = this.el("linked-repositories"); list.replaceChildren();
+    for (const repo of state.linked) {
+      const item = this.node("li"), details = this.node("div"), name = repo.owner && !repo.name.startsWith(`${repo.owner}/`) ? `${repo.owner}/${repo.name}` : repo.name;
+      details.append(this.node("strong", name), this.node("span", [typeof repo.provider === "object" ? repo.provider?.name : repo.provider, repo.branchName && `Branch: ${repo.branchName}`].filter(Boolean).join(" · "), {class: "small muted"}));
+      const button = this.node("button", "Unlink", {type: "button", class: "button-secondary", "aria-label": `Unlink ${name}`});
+      button.dataset.unlinkRepository = String(repo.repositoryId);
+      button.addEventListener("click", () => { if (this.win.confirm(`Unlink ${name} from this project?`)) this.linkRepository(String(repo.repositoryId), true); });
+      item.append(details, button); list.append(item);
+    }
+    if (state.linkedReady && !state.linked.length) list.append(this.node("li", "No repositories are linked yet.", {class: "empty-state"}));
+    const linked = new Set(state.linked.map(repo => String(repo.repositoryId)));
+    const available = state.available.filter(repo => !linked.has(String(repo.id)));
+    const filtered = matching(available, this.el("repository-search").value, ["name"]);
+    const select = this.el("repository-picker"), selected = select.value; select.replaceChildren();
+    this.option(select, "", filtered.length ? "Choose a repository" : "No matching repositories");
+    for (const repo of filtered) this.option(select, String(repo.id), repo.name);
+    if (filtered.some(repo => String(repo.id) === selected)) select.value = selected;
+    this.el("repository-availability").textContent = !state.availableReady ? "Organization repositories could not be loaded. Refresh to retry." : !state.available.length ? "No repositories are available from your Sentry integrations. Add an SCM integration and its repositories in Sentry first." : !available.length ? "All available organization repositories are already linked." : !filtered.length ? "No repositories match this search." : "Choose a repository already connected to this organization in Sentry.";
+    this.repositoryPermissions();
+  }
+  repositoryPermissions() {
+    if (!this.repositories) return;
+    const state = this.repositories, locked = this.busy || state.busy;
+    this.el("return-to-issue").disabled = this.busy || !!state.mutating;
+    this.el("reload").disabled = this.busy || !!state.mutating;
+    this.el("refresh-repositories").disabled = locked;
+    this.el("repository-link-controls").hidden = !this.canEdit;
+    this.el("repository-search").disabled = locked || !state.availableReady || !this.canEdit;
+    this.el("repository-picker").disabled = locked || !state.availableReady || !state.linkedReady || !this.canEdit;
+    this.el("link-repository").disabled = locked || !state.availableReady || !state.linkedReady || !this.canEdit || !this.el("repository-picker").value;
+    for (const button of this.el("linked-repositories").querySelectorAll("button")) button.disabled = locked || !state.linkedReady || !this.canEdit;
+  }
+  async linkRepository(id, unlink = false) {
+    const state = this.repositories;
+    if (!this.canEdit || this.busy || state.busy || !state.linkedReady || !id) return;
+    if (unlink ? !state.linked.some(repo => String(repo.repositoryId) === id) : !state.availableReady || !state.available.some(repo => String(repo.id) === id)) return;
+    state.busy = true; state.mutating = true; this.repositoryPermissions(); this.el("repository-error").hidden = true;
+    this.el("repository-status").textContent = unlink ? "Unlinking repository…" : "Linking repository…";
+    let saved = false;
+    try {
+      await this.api.request(`${this.app.dataset.repositories}${unlink ? `${encodeURIComponent(id)}/` : ""}`, unlink ? "DELETE" : "POST", unlink ? undefined : {repos: [{repositoryId: id}]});
+      saved = true; this.notifySaved("project");
+      this.status(`Repository ${unlink ? "unlinked" : "linked"}. Other project and model edits have been kept.`);
+    } catch (error) { this.el("repository-error").textContent = error.message; this.el("repository-error").hidden = false; this.el("repository-status").textContent = "Repository change did not complete. Refresh or retry."; }
+    finally { state.busy = false; state.mutating = false; this.repositoryPermissions(); }
+    if (saved) await this.loadRepositories();
+  }
   renderProjectProfiles() {
     if (!this.project) return;
     this.profileOptions("profile", this.project.settings.profile, "Choose a default profile");
@@ -374,14 +479,19 @@ export class SettingsPage {
     catch (error) { this.invalidProjectJSON = true; if (strict) throw error; }
   }
   permissions() {
+    this.repositoryPermissions();
     this.catalogPermissions();
     const locked = this.busy || !this.setup || !this.canManage || this.draft?.deployment;
     this.el("model-fields").disabled = locked; this.el("project-fields").disabled = this.busy || !this.canEdit;
     this.el("new-profile").disabled = this.busy || !this.setup || !this.canManage;
     this.el("profile-editor-select").disabled = this.busy || !this.setup; this.el("profile-search").disabled = this.busy || !this.setup;
-    this.el("reload").disabled = this.busy;
+    this.el("reload").disabled = this.busy || !!this.repositories?.mutating;
+    this.el("return-to-issue").disabled = this.busy || !!this.repositories?.mutating;
     this.el("model-name").readOnly = !!this.draft?.row;
     this.el("save-model").disabled = locked || !this.modelDirty;
+    this.el("save-and-use").hidden = !this.canEdit || !this.needsProjectSelection;
+    this.el("save-and-use").disabled = this.busy || !this.setup || !this.draft || (!this.draft.row || this.modelDirty) && !this.canManage;
+    this.el("save-and-use").textContent = this.draft?.row && !this.modelDirty ? "Use for this project" : "Save and use for this project";
     this.el("discard-model").disabled = this.busy || !this.modelDirty;
     this.el("delete-model").disabled = locked || !this.draft?.row;
     this.el("save-project").disabled = this.busy || !this.canEdit || !this.projectDirty;
@@ -398,23 +508,53 @@ export class SettingsPage {
     this.el("encryption-status").textContent = this.setup?.encryption_available ? "Credentials are encrypted in backend storage. Saved values are never displayed." : "Credential storage is unavailable. Configure STOOPWATCH_SETTINGS_ENCRYPTION_KEY on the backend to save credentials. Project settings and deployment profiles remain available.";
     this.el("encryption-status").className = `notice ${this.setup?.encryption_available ? "notice-subtle" : "notice-warning"}`;
   }
+  async persistProfile() {
+    this.collectModel(true); const body = this.draft.payload();
+    const response = await this.api.request(this.app.dataset.profiles, "POST", body);
+    this.notifySaved("model");
+    // Apply the acknowledged row immediately, including its revision and empty
+    // secret form, even if a subsequent project selection cannot be saved.
+    this.profiles = [...this.profiles.filter(row => row.name !== response.profile.name), response.profile].sort((a, b) => a.name.localeCompare(b.name));
+    this.configuration.profiles = this.profiles;
+    this.openProfile(response.profile.name); this.renderProjectProfiles();
+    return response.profile;
+  }
   async saveProfile() {
     if (!this.canManage || this.draft?.deployment || !this.draft) return;
     await this.work(async () => {
-      this.collectModel(true); const body = this.draft.payload();
-      const response = await this.api.request(this.app.dataset.profiles, "POST", body);
-      // Commit the acknowledged row immediately; a follow-up read must not turn a
-      // successful save into a stale-revision retry or leave new secrets in memory.
-      this.profiles = [...this.profiles.filter(row => row.name !== response.profile.name), response.profile].sort((a, b) => a.name.localeCompare(b.name));
-      this.configuration.profiles = this.profiles;
-      this.openProfile(response.profile.name); this.renderProjectProfiles();
-      this.status(`Saved ${body.name}. Choose it in Project setup to use it for this project.`);
+      const saved = await this.persistProfile();
+      this.status(`Saved ${saved.name}. Choose it in Project setup to use it for this project.`);
     }, "Saving model profile…");
+  }
+  async saveAndUse() {
+    if (!this.canEdit || !this.needsProjectSelection || !this.draft || !this.project || this.busy) return;
+    const saveModel = !this.draft.row || this.modelDirty;
+    if (saveModel && (!this.canManage || this.draft.deployment)) return;
+    await this.work(async () => {
+      const selected = saveModel ? await this.persistProfile() : this.draft.row;
+      const previous = this.project;
+      const body = {expected_revision: this.configuration.revision,
+        settings: {...clone(this.configuration.settings), enabled: true, profile: selected.name}};
+      let result;
+      try { result = await this.api.request(this.app.dataset.api, "POST", body); }
+      catch (error) {
+        error.message = `The model profile is saved, but it could not be selected for this project. ${error.message}`;
+        throw error;
+      }
+      this.notifySaved("project"); this.configuration = result;
+      this.project = projectDraftAfterSelection(result, previous); this.profiles = result.profiles || this.profiles;
+      // Only these controls changed. Keep unrelated text, including unfinished
+      // JSON, exactly as entered rather than re-rendering the project form.
+      this.el("enabled").checked = true; this.renderProjectProfiles(); this.renderProfileList();
+      this.el("project-source").textContent = `${result.source} settings · revision ${result.revision}`;
+      this.status(`Hunch is enabled for this project using ${selected.name}.${this.projectDirty ? " Your other project edits remain unsaved." : ""}`);
+    }, "Saving model and project selection…", "project");
   }
   async saveProject() {
     if (!this.canEdit || !this.project) return;
     await this.work(async () => {
       this.collectProject(true); const result = await this.api.request(this.app.dataset.api, "POST", this.project.payload());
+      this.notifySaved("project");
       this.configuration = result; this.project = new ProjectDraft(result); this.profiles = result.profiles || this.profiles;
       this.invalidProjectJSON = false; this.renderProject(); this.renderProfileList();
       this.status("Project settings saved. Your model profile draft has been kept.");
@@ -426,6 +566,7 @@ export class SettingsPage {
     await this.work(async () => {
       const name = this.draft.name;
       await this.api.request(this.app.dataset.profiles, "DELETE", {name, expected_revision: this.draft.row.revision});
+      this.notifySaved("model");
       this.profiles = this.profiles.filter(row => row.name !== name); this.configuration.profiles = this.profiles;
       this.openProfile(this.profiles[0]?.name || ""); this.renderProjectProfiles(); this.status("Model profile deleted.");
     }, "Deleting model profile…");

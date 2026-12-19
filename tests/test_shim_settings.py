@@ -138,6 +138,8 @@ def test_settings_page_is_available_without_a_run_and_escapes_names():
     assert b"org&lt;script&gt;" in response.content
     assert b"project<script>" not in response.content
     assert b"settings.js" in response.content
+    assert f'data-repositories="/api/0/projects/{ORG}/4/stoopwatch/repositories/"'.encode() in response.content
+    assert f'data-available-repositories="/api/0/organizations/{ORG}/repos/"'.encode() in response.content
     assert response["Cache-Control"] == "private, no-store"
     assert client.get(PAGE, HTTP_X_ANONYMOUS="1").status_code == 403
     assert client.get(PAGE.replace("/4/", "/5/")).status_code == 404
@@ -145,7 +147,7 @@ def test_settings_page_is_available_without_a_run_and_escapes_names():
 
 @pytest.mark.parametrize("route,data,method", [
     (PROJECT, {"expected_revision": 3, "settings": {"enabled": True}}, "post"),
-    (PROFILES, {"name": "team", "expected_revision": 0, "profile": {}, "api_key": "private-key"}, "post"),
+    (PROFILES, {"name": "team", "expected_revision": 0, "profile": {}, "credentials": {"api_key": "private-key"}}, "post"),
     (PROFILES, {"name": "team", "expected_revision": 1}, "delete"),
     (VALIDATE, {"name": "team", "expected_revision": 0, "profile": {}}, "post"),
     (TEST, {"name": "team", "expected_revision": 0, "confirm_billable": True, "timeout_seconds": 60}, "post"),
@@ -220,7 +222,7 @@ def test_revision_conflicts_and_safe_failures_are_preserved_without_secret_loggi
     def failure(*args):
         raise RuntimeError("private-key")
     monkeypatch.setattr(host, "proxy_settings", failure)
-    response = mutate(client, token, PROFILES, {"name": "team", "expected_revision": 3, "profile": {}, "api_key": "private-key"})
+    response = mutate(client, token, PROFILES, {"name": "team", "expected_revision": 3, "profile": {}, "credentials": {"api_key": "private-key"}})
     assert response.status_code == 500
     assert b"private-key" not in response.content
     assert "private-key" not in caplog.text

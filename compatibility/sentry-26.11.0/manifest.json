@@ -57,5 +57,12 @@
       "sha": "affdd47ec1d75c7249969969f2d406ebf1385a99",
       "url": "https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/src/sentry/scm/endpoints/scm_rpc.py"
     }
-  ]
+  ],
+  "native_integration": {
+    "manifest": "deploy/sentry/frontend/manifest.json",
+    "backend_version": "0.3.0a1",
+    "shim_version": "0.3.0a1",
+    "store_schema_version": 2,
+    "configuration_schema_version": 2
+  }
 }

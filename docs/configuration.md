@@ -1,6 +1,6 @@
 # Configure Hunch from Sentry
 
-Open **Hunch settings** from a Stoopwatch issue page, or visit
+Open **Hunch settings** from the native Hunch panel on Sentry's issue page, or visit
 `/stoopwatch/<organization-id-or-slug>/projects/<project-id-or-slug>/settings/`
 on your Sentry host. The shim supplies this page using your existing Sentry
 session. Both the shim and backend recheck current Sentry permissions for requests.
@@ -19,15 +19,30 @@ Use **Models & credentials** to create a reusable organization profile:
 2. Browse or search the model catalog. Entries show context/output capacities
    and tool support. Use **Custom model ID** for local models, deployment names,
    inference-profile IDs and other identifiers not listed in the catalog.
-3. Enter credentials, then adjust optional generation settings or execution
-   budgets. Common settings have dedicated controls; additional SDK settings and
-   compatibility overrides remain available under advanced settings.
+3. Enter credentials. Ordinary hosted models need only provider, model and
+   credentials; the profile name is suggested automatically. Optional endpoint,
+   generation and budget controls are under **Advanced settings**. Required cloud
+   options remain visible when the selected provider needs them.
 4. Use **Check configuration** for nonbillable validation, or explicitly confirm
    **Test connection & tools** for a real, billable tool-calling round trip.
-5. Save the profile, then choose it in **Project setup** as the default or a stage
-   override. Testing does not save edits or send issue/repository data.
+5. For initial setup, choose **Save and use for this project** to save the profile
+   and enable the project together. Otherwise save it and select it in **Project
+   setup** as a default or stage override. Testing does not save edits or send
+   issue/repository data. Saving never makes a model call.
 
-The form and backend share one provider registry. Native model families include
+Provider discovery comes from the installed PydanticAI package's public
+[`AgentSpec` schema](https://pydantic.dev/docs/ai/agent-spec/#models-with-a-configured-provider).
+This lists the installed providers supported by SDK agent specifications; it is
+not an exhaustive list of every specialized SDK interface. The form and backend
+share that inventory, with aliases grouped by adapter.
+Stoopwatch adds credential forms, endpoint presets and runtime configuration;
+these are not fully described by the SDK schema. Newly discovered adapters that
+still need Hunch support appear as unavailable with an explanation. Missing SDK
+dependencies are also identified before a profile can be used. Install the
+`agent` extra in the Stoopwatch image; discovery requires no credentials or
+network access. Distinct endpoint variants remain separate selectable profiles.
+
+Native model families include
 OpenAI Chat/Responses, Anthropic, Google Gemini/Vertex, Amazon Bedrock, Groq,
 Mistral, Cohere, Hugging Face, OpenRouter, xAI, Cloudflare Workers AI,
 Google Interactions, Bedrock Mantle and Pydantic AI Gateway. Named compatible
@@ -46,8 +61,11 @@ session token; Azure accepts an API key or Entra token. Temporary AWS/Entra cred
 they expire. Browser configuration cannot select arbitrary server files, cloud
 profiles or environment-variable names.
 
-The model catalog comes from the configured models.dev source or offline catalog
-file. Saving, checking and starting a stage resolve fresh metadata, so a saved
+Model names, tool-calling capability, context and output capacities come from
+[models.dev](https://models.dev), or the configured offline catalog file. The SDK
+provider inventory and model catalog have separate purposes: a catalog entry does
+not prove a runtime adapter or authentication flow is implemented. Saving,
+checking and starting a stage resolve fresh metadata, so a saved
 model is not stranded behind another pod's old catalog snapshot. Browsing reuses a
 local snapshot until refreshed. A custom model can map to a catalog entry or
 supply its documented context and output capacities. There is no guessed capacity fallback. Azure's deployment
@@ -88,7 +106,8 @@ Each project can set:
 - Whether to use all Sentry-linked repositories, or only explicitly selected IDs.
 - Per-repository branch overrides and advisory verification commands for the brief.
 
-Repository associations themselves remain managed by **Project repositories**.
+Repository associations themselves are managed by **Project repositories** in
+this settings screen, using Sentry's native repository integration records.
 An explicit ID does not grant access to an unlinked or unauthorized repository.
 Verification command strings are suggestions for the receiving implementation
 agent; Hunch does not execute them. Repository `skills-lock.json` selects skills;
@@ -102,8 +121,7 @@ automatic model chains or fallback sequences.
 
 ## Persistence and timing
 
-UI records live in additive tables in the existing `stoopwatch` PostgreSQL
-schema. They override deployment project defaults and survive pod restarts.
+UI records live in the backend's `stoopwatch` PostgreSQL schema. They override deployment project defaults and survive pod restarts.
 Every backend pod reads the shared database; no settings cache or extra service
 is needed. Keep deployment defaults consistent across pods.
 
@@ -153,13 +171,18 @@ storage and MCP executable/endpoint definitions remain deployment concerns. UI
 profile credentials are stored encrypted in PostgreSQL; endpoint and generation
 settings are ordinary nonsecret configuration and must not contain credentials.
 
-## Upgrade from the initial settings UI
+## Release and popup behavior
 
-Install backend **0.2.0a4** and shim **0.2.0a3** wheels (or rebuild their images).
-Complete the backend replica upgrade before serving the new shim UI and accepting
-configuration changes; do not mix backend versions during configuration writes.
-Keep the existing settings encryption key. Existing API-key profiles are read
-without re-entering credentials; their next save writes the new structured
-credential envelope. PostgreSQL schema additions run at backend startup. Older
-backend releases cannot read the new envelope, so downgrading requires restoring
-the corresponding database backup.
+Use matching **0.3.0a1** backend and shim wheels with the pinned native frontend
+patch. This is a breaking release using fresh database/configuration schema 2.
+There is no automatic upgrade, legacy credential envelope, or top-level `api_key`
+alias. Preserve the old database separately if needed; point this release at a
+new dedicated database and recreate its settings. All replicas must use the same
+release, configuration and encryption key.
+
+When opened from Hunch, settings runs in a same-origin popup. An acknowledged
+save notifies only its opener; no credential values are included. The native
+panel rechecks readiness after saves and when the popup closes. If popups are
+blocked, the panel offers a normal settings link. Unsaved changes are protected
+when closing, reloading or switching profiles. The standalone settings URL above
+also works; the former standalone issue investigation page has been removed.

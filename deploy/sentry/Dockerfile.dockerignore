@@ -2,7 +2,12 @@
 !dist/
 !dist/sentry-shim/
 !dist/sentry-shim/stoopwatch_sentry_shim-*.whl
+!dist/sentry-overlay/
+!dist/sentry-overlay/**
 !deploy/
 !deploy/sentry/
 !deploy/sentry/Dockerfile
 !deploy/sentry/Dockerfile.dockerignore
+!deploy/sentry/frontend/
+!deploy/sentry/frontend/apply.py
+!deploy/sentry/frontend/manifest.json

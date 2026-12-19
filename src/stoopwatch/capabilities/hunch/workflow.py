@@ -20,7 +20,7 @@ from stoopwatch.git_broker import GitBroker
 from stoopwatch.policy import enabled_repositories
 from stoopwatch.providers import runtime_model
 from stoopwatch.scm import ScmClient
-from stoopwatch.skills import SkillsResolver, validate_skill_packages
+from stoopwatch.skills import SkillsResolver
 from stoopwatch.workspace import Workspace, archive_io, relative_path, restore_tree, snapshot_tree
 
 from . import DEFINITION
@@ -276,17 +276,13 @@ class Workflow:
                         filename = directory.joinpath(*relative_path(name).parts)
                         files[filename.relative_to(root).as_posix()] = hashlib.sha256(filename.read_bytes()).hexdigest()
                 rows.append(row)
-            return {"catalog_version": 1, "lock_digest": digest,
+            return {"lock_digest": digest,
                     "directory": destination.relative_to(root).as_posix(), "rows": rows, "files": files}
 
         digest = await asyncio.to_thread(lock_digest)
         previous = stored.get("skills")
         if previous and previous["lock_digest"] == digest:
             rows = await asyncio.to_thread(rebind, previous)
-            if previous.get("catalog_version") != 1:
-                rows = await validate_skill_packages(rows, root / "skill-sources")
-                destination = root.joinpath(*relative_path(previous["directory"]).parts)
-                stored["skills"] = await asyncio.to_thread(freeze, rows, destination, digest)
             return rows, False
         destination = Path(tempfile.mkdtemp(prefix=f"repo-{identifier}-", dir=root / "skills"))
         try:

@@ -1,0 +1,1507 @@
+diff --git a/src/sentry/seer/autofix/autofix_agent.py b/src/sentry/seer/autofix/autofix_agent.py
+--- a/src/sentry/seer/autofix/autofix_agent.py
++++ b/src/sentry/seer/autofix/autofix_agent.py
+@@ -4,6 +4,7 @@
+ import re
+ from collections.abc import Sequence
+ from typing import TYPE_CHECKING, Any, cast
++from uuid import UUID
+ 
+ from rest_framework.exceptions import PermissionDenied
+ from scm.types import GetBranchProtocol, GetRepositoryProtocol
+@@ -453,6 +454,8 @@
+     iteration_id: int | None = None,
+     allow_free_cohort: bool = False,
+     single_run: bool = False,
++    hunch_request_id: UUID | None = None,
++    hunch_expected_revision: int | None = None,
+ ) -> SeerRun:
+     """
+     Start or continue an agent-based autofix run.
+@@ -505,6 +508,8 @@
+             insert_index=insert_index,
+             step_args=step_args,
+             user_context=user_context,
++            hunch_request_id=hunch_request_id,
++            hunch_expected_revision=hunch_expected_revision,
+             stopping_point=stopping_point,
+             allow_free_cohort=allow_free_cohort,
+             user=user,
+diff --git a/src/sentry/seer/autofix/feature/dispatch.py b/src/sentry/seer/autofix/feature/dispatch.py
+--- a/src/sentry/seer/autofix/feature/dispatch.py
++++ b/src/sentry/seer/autofix/feature/dispatch.py
+@@ -4,6 +4,7 @@
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from typing import Any
++from uuid import UUID
+ 
+ from django.contrib.auth.models import AnonymousUser
+ from django.db.models import Q, QuerySet
+@@ -67,6 +68,8 @@
+     existing_run_id: int | None = None
+     insert_index: int | None = None
+     user_context: str | None = None
++    hunch_request_id: UUID | None = None
++    hunch_expected_revision: int | None = None
+     stopping_point: AutofixStoppingPoint | None = None
+     allow_free_cohort: bool = False
+     user: User | RpcUser | AnonymousUser | None = None
+@@ -396,6 +399,8 @@
+             payload.pr_internal_settings = _single_run_pr_internal_settings(group, args.referrer)
+     else:
+         payload = AutofixFeaturePayload(
++            hunch_request_id=args.hunch_request_id,
++            hunch_expected_revision=args.hunch_expected_revision,
+             group_id=group.id,
+             project_id=group.project_id,
+             short_id=short_id,
+@@ -412,6 +417,14 @@
+         enable_coding = args.step in (AutofixStep.CODE_CHANGES, AutofixStep.PR_ITERATION)
+         open_pr = False
+ 
++    # Normalize the typed UUID at the JSON/outbox boundary.
++    wire_payload = payload.dict()
++    if args.hunch_request_id is not None:
++        wire_payload["hunch_request_id"] = str(args.hunch_request_id)
++    else:
++        wire_payload.pop("hunch_request_id", None)
++        wire_payload.pop("hunch_expected_revision", None)
++
+     client = SeerAgentClient(
+         organization=group.organization,
+         project=group.project,
+@@ -449,7 +462,7 @@
+     if is_new_run:
+         run = client.start_feature_run(
+             feature_id=SINGLE_RUN_FEATURE_ID if single_run else FEATURE_ID,
+-            payload=payload.dict(),
++            payload=wire_payload,
+             referrer=args.referrer.value,
+             user_org_context=user_org_context,
+             proxy_headers=get_proxy_headers(),
+@@ -463,7 +476,7 @@
+ 
+         run = client.continue_feature_run(
+             existing_agent_run=existing_agent_run,
+-            payload=payload.dict(),
++            payload=wire_payload,
+             referrer=args.referrer.value,
+             user_org_context=user_org_context,
+             proxy_headers=get_proxy_headers(),
+diff --git a/src/sentry/seer/autofix/feature/models.py b/src/sentry/seer/autofix/feature/models.py
+--- a/src/sentry/seer/autofix/feature/models.py
++++ b/src/sentry/seer/autofix/feature/models.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from typing import Literal
++from uuid import UUID
+ 
+ from pydantic import BaseModel, Field
+ 
+@@ -86,6 +87,8 @@
+     insert_index: int | None = None
+     # Not to be confused with user_org_context, this is free-form context added by the user.
+     user_context: str | None = None
++    hunch_request_id: UUID | None = None
++    hunch_expected_revision: int | None = Field(default=None, ge=0)
+     stopping_point: str | None = None
+ 
+ 
+diff --git a/src/sentry/seer/endpoints/group_ai_autofix.py b/src/sentry/seer/endpoints/group_ai_autofix.py
+--- a/src/sentry/seer/endpoints/group_ai_autofix.py
++++ b/src/sentry/seer/endpoints/group_ai_autofix.py
+@@ -5,6 +5,7 @@
+ from collections.abc import Collection
+ from typing import Annotated, Any, Final, Literal, NotRequired, TypedDict
+ 
++from django.conf import settings
+ from drf_spectacular.utils import OpenApiParameter, extend_schema
+ from rest_framework import serializers, status
+ from rest_framework.exceptions import PermissionDenied
+@@ -298,6 +299,8 @@
+             "precedence when both are given."
+         ),
+     )
++    hunch_request_id = serializers.UUIDField(required=False)
++    hunch_expected_revision = serializers.IntegerField(required=False, min_value=0)
+     integration_id = serializers.IntegerField(
+         required=False,
+         help_text="Coding agent integration ID. Required for coding_agent_handoff step (unless provider is specified).",
+@@ -326,6 +329,20 @@
+     )
+ 
+     def validate(self, data: dict[str, Any]) -> dict[str, Any]:
++        has_request = "hunch_request_id" in data
++        has_revision = "hunch_expected_revision" in data
++        if has_request != has_revision:
++            raise serializers.ValidationError(
++                "Hunch request ID and revision must be provided together."
++            )
++        if getattr(settings, "STOOPWATCH_ENABLED", False):
++            is_continuation = "run_id" in data or "sentry_run_id" in data
++            if is_continuation != has_request:
++                raise serializers.ValidationError(
++                    "Hunch continuations require a request ID and current revision; new investigations must omit them."
++                )
++        elif has_request:
++            raise serializers.ValidationError("Hunch is not enabled on this installation.")
+         stopping_point = data.get("stopping_point", None)
+         # Stopping points take precedence and forces full automation from `root_cause`
+         if stopping_point:
+@@ -634,6 +651,8 @@
+                         ),
+                         run_id=resolved_run_id,
+                         user_context=user_context,
++                        hunch_request_id=data.get("hunch_request_id"),
++                        hunch_expected_revision=data.get("hunch_expected_revision"),
+                         insert_index=data.get("insert_index"),
+                         user=acting_user(request.user),
+                         # TRIGGER_AUTOFIX attributes a kickoff, so only steps the
+diff --git a/src/sentry/seer/seer_setup.py b/src/sentry/seer/seer_setup.py
+--- a/src/sentry/seer/seer_setup.py
++++ b/src/sentry/seer/seer_setup.py
+@@ -21,7 +21,7 @@
+ 
+ 
+ def has_seer_access(organization: Organization | RpcOrganization) -> bool:
+-    return (not is_self_hosted() or settings.IS_DEV) and not bool(
++    return (not is_self_hosted() or settings.IS_DEV or getattr(settings, "STOOPWATCH_ENABLED", False)) and not bool(
+         organization.get_option("sentry:hide_ai_features")
+     )
+ 
+@@ -29,7 +29,7 @@
+ def has_seer_access_with_detail(
+     organization: Organization | RpcOrganization,
+ ) -> tuple[bool, str | None]:
+-    if is_self_hosted() and not settings.IS_DEV:
++    if is_self_hosted() and not settings.IS_DEV and not getattr(settings, "STOOPWATCH_ENABLED", False):
+         return False, "Seer is not available on this installation."
+ 
+     if organization.get_option("sentry:hide_ai_features"):
+diff --git a/src/sentry/web/client_config.py b/src/sentry/web/client_config.py
+--- a/src/sentry/web/client_config.py
++++ b/src/sentry/web/client_config.py
+@@ -460,6 +460,7 @@
+             # Maintain isOnPremise key for backcompat (plugins?).
+             "isOnPremise": is_self_hosted(),
+             "isSelfHosted": is_self_hosted(),
++            "stoopwatchEnabled": bool(getattr(settings, "STOOPWATCH_ENABLED", False)),
+             "isSelfHostedErrorsOnly": is_self_hosted_errors_only(),
+             # sentryMode intends to supersede isSelfHosted,
+             # so we can differentiate between "SELF_HOSTED", "SINGLE_TENANT", and "SAAS".
+diff --git a/static/app/components/events/autofix/hunch/briefDetails.tsx b/static/app/components/events/autofix/hunch/briefDetails.tsx
+new file mode 100644
+--- /dev/null
++++ b/static/app/components/events/autofix/hunch/briefDetails.tsx
+@@ -0,0 +1,49 @@
++import {Fragment} from 'react';
++
++import {Stack} from '@sentry/scraps/layout';
++import {Heading, Text} from '@sentry/scraps/text';
++
++import {SeerMarkdown} from 'sentry/components/seer/markdown';
++import {t} from 'sentry/locale';
++
++import type {HunchState} from './state';
++
++/** These are proposed actions from the saved report, never execution results. */
++export function HunchBriefDetails({
++  report,
++  showProposedFix,
++}: {
++  report: NonNullable<HunchState['report']>;
++  showProposedFix: boolean;
++}) {
++  const sections = [
++    {title: t('Proposed fix'), items: showProposedFix ? report.proposed_fix : []},
++    {title: t('Proposed verification commands'), items: report.verification_commands},
++    {title: t('Acceptance criteria'), items: report.acceptance_criteria},
++    {title: t('Unknowns and missing context'), items: report.unknowns},
++  ];
++  return (
++    <Stack gap="md">
++      <Text variant="muted">{t('Diagnosis confidence: %s', report.confidence)}</Text>
++      {sections
++        .filter(section => section.items.length > 0)
++        .map(section => (
++          <Fragment key={section.title}>
++            <Heading as="h3">{section.title}</Heading>
++            {section.items.map((item, index) => (
++              <SeerMarkdown key={index} raw={item} />
++            ))}
++          </Fragment>
++        ))}
++      {report.evidence.length > 0 && <Heading as="h3">{t('Evidence')}</Heading>}
++      {report.evidence.map(item => (
++        <Stack key={item.id} gap="xs">
++          <Text bold>
++            {item.id}: {item.source}
++          </Text>
++          <SeerMarkdown raw={item.observation} />
++        </Stack>
++      ))}
++    </Stack>
++  );
++}
+diff --git a/static/app/components/events/autofix/hunch/index.spec.tsx b/static/app/components/events/autofix/hunch/index.spec.tsx
+new file mode 100644
+--- /dev/null
++++ b/static/app/components/events/autofix/hunch/index.spec.tsx
+@@ -0,0 +1,415 @@
++import {GroupFixture} from 'sentry-fixture/group';
++import {OrganizationFixture} from 'sentry-fixture/organization';
++import {ProjectFixture} from 'sentry-fixture/project';
++
++import {act, render, screen, userEvent, waitFor} from 'sentry-test/reactTestingLibrary';
++
++import {
++  getPollInterval,
++  type ExplorerAutofixState,
++} from 'sentry/components/events/autofix/useExplorerAutofix';
++import {ConfigStore} from 'sentry/stores/configStore';
++import {areAiFeaturesAllowed} from 'sentry/utils/seer/areAiFeaturesAllowed';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
++
++import {HunchPanel, HunchSidebar} from '.';
++
++const organization = OrganizationFixture();
++const project = ProjectFixture();
++const group = GroupFixture({project});
++const endpoint = `/organizations/${organization.slug}/issues/${group.id}/autofix/`;
++const settingsUrl = `/stoopwatch/${organization.slug}/projects/${project.id}/settings/?popup=1`;
++const setup = {
++  billing: null,
++  integration: {ok: true, reason: null},
++  seerReposLinked: false,
++  stoopwatch: {
++    ready: true,
++    enabled: true,
++    can_write: true,
++    problems: [],
++    settings_url: settingsUrl,
++  },
++};
++
++function state(overrides: Record<string, unknown> = {}): ExplorerAutofixState {
++  return {
++    run_id: 123,
++    status: 'completed',
++    updated_at: '2026-12-19T00:00:00Z',
++    blocks: [
++      {
++        id: 'root-cause',
++        timestamp: '2026-12-19T00:00:00Z',
++        message: {role: 'assistant', content: null, metadata: {step: 'root_cause'}},
++        artifacts: [
++          {
++            key: 'root_cause',
++            reason: 'Investigation',
++            data: {
++              one_line_description: 'Payment declines escape the resolver',
++              cause: 'The resolver rethrows a handled decline.',
++              five_whys: ['The decline has no mapping.'],
++            },
++          },
++          {
++            key: 'hunch',
++            reason: 'Hunch status',
++            data: {
++              run_id: 123,
++              revision: 3,
++              status: 'completed',
++              current_stage: 'investigate',
++              owner_user_id: 1,
++              delivery_pending: false,
++              brief_available: true,
++              can_refine: true,
++              can_cancel: false,
++              ...overrides,
++            },
++          },
++        ],
++      },
++    ],
++  };
++}
++
++beforeEach(() => {
++  let nextId = 0;
++  Object.defineProperty(crypto, 'randomUUID', {
++    value: () => `00000000-0000-4000-a000-${String(++nextId).padStart(12, '0')}`,
++    configurable: true,
++  });
++  MockApiClient.clearMockResponses();
++  ConfigStore.set('isSelfHosted', true);
++  ConfigStore.set('stoopwatchEnabled', true);
++  MockApiClient.addMockResponse({url: `${endpoint}setup/`, body: setup});
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: null}});
++});
++afterEach(() => {
++  ConfigStore.set('stoopwatchEnabled', false);
++  jest.restoreAllMocks();
++});
++
++it('enables only the Hunch issue surface and respects the organization AI opt-out', () => {
++  expect(isHunchEnabled(organization)).toBe(true);
++  expect(areAiFeaturesAllowed(organization)).toBe(false);
++  expect(isHunchEnabled({...organization, hideAiFeatures: true})).toBe(false);
++  ConfigStore.set('stoopwatchEnabled', false);
++  expect(isHunchEnabled(organization)).toBe(false);
++});
++
++it('opens the native issue tab from its Hunch sidebar', () => {
++  render(<HunchSidebar group={group} project={project} />, {organization});
++  expect(screen.getByRole('button', {name: 'Open Hunch'})).toHaveAttribute(
++    'href',
++    `/organizations/${organization.slug}/issues/${group.id}/autofix/`
++  );
++});
++
++it('starts through the native Autofix API and renders its root-cause artifact', async () => {
++  const post = MockApiClient.addMockResponse({
++    url: endpoint,
++    method: 'POST',
++    body: {run_id: 123},
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await waitFor(() =>
++    expect(screen.getByRole('button', {name: 'Investigate'})).toBeEnabled()
++  );
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: state()}});
++  await userEvent.click(screen.getByRole('button', {name: 'Investigate'}));
++  expect(
++    await screen.findByText('Payment declines escape the resolver')
++  ).toBeInTheDocument();
++  expect(post).toHaveBeenCalledWith(
++    endpoint,
++    expect.objectContaining({data: {step: 'root_cause', referrer: 'api.web'}})
++  );
++  expect(screen.getByRole('button', {name: 'Download hunch.md'})).toBeEnabled();
++  expect(
++    screen.queryByRole('button', {
++      name: /Create.*PR|Code Changes|Open Autofix|Re-run step/,
++    })
++  ).not.toBeInTheDocument();
++});
++
++it('refines through the native solution stage with the current run and user context', async () => {
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: state()}});
++  const post = MockApiClient.addMockResponse({
++    url: endpoint,
++    method: 'POST',
++    body: {run_id: 123},
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await userEvent.type(
++    await screen.findByRole('textbox', {name: 'Additional context for Hunch'}),
++    'Account for retries.'
++  );
++  await userEvent.click(screen.getByRole('button', {name: 'Refine brief and plan'}));
++  await waitFor(() =>
++    expect(post).toHaveBeenCalledWith(
++      endpoint,
++      expect.objectContaining({
++        data: {
++          step: 'solution',
++          run_id: 123,
++          user_context: 'Account for retries.',
++          referrer: 'api.web',
++          hunch_request_id: expect.any(String),
++          hunch_expected_revision: 3,
++        },
++      })
++    )
++  );
++  expect(screen.getByText('Payment declines escape the resolver')).toBeInTheDocument();
++});
++
++it('shows setup problems and keeps billable actions disabled until configured', async () => {
++  MockApiClient.addMockResponse({
++    url: `${endpoint}setup/`,
++    body: {
++      ...setup,
++      stoopwatch: {
++        ...setup.stoopwatch,
++        ready: false,
++        problems: [{code: 'model', message: 'Choose a model profile in Hunch settings.'}],
++      },
++    },
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  expect(
++    await screen.findByText('Choose a model profile in Hunch settings.')
++  ).toBeInTheDocument();
++  expect(screen.getByRole('button', {name: 'Investigate'})).toBeDisabled();
++});
++
++it('shows safe execution errors while retaining the last completed brief', async () => {
++  MockApiClient.addMockResponse({
++    url: endpoint,
++    body: {
++      autofix: {
++        ...state({
++          status: 'failed',
++          current_stage: 'refine',
++          error: {kind: 'model_timeout', message: 'The model request timed out.'},
++        }),
++        status: 'error',
++      },
++    },
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  expect(await screen.findByText('The model request timed out.')).toBeInTheDocument();
++  expect(screen.getByRole('button', {name: 'Download hunch.md'})).toBeEnabled();
++});
++
++it('refreshes setup only for messages from its same-origin settings popup', async () => {
++  const popup = {closed: false, focus: jest.fn()} as unknown as Window;
++  const open = jest.spyOn(window, 'open').mockReturnValue(popup);
++  const getSetup = MockApiClient.addMockResponse({url: `${endpoint}setup/`, body: setup});
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await waitFor(() =>
++    expect(screen.getByRole('button', {name: 'Investigate'})).toBeEnabled()
++  );
++  await userEvent.click(screen.getByRole('button', {name: 'Settings'}));
++  expect(open).toHaveBeenCalledWith(
++    `${window.location.origin}${settingsUrl}`,
++    expect.any(String),
++    expect.any(String)
++  );
++  const count = getSetup.mock.calls.length;
++  act(() =>
++    window.dispatchEvent(
++      new MessageEvent('message', {
++        origin: 'https://other.invalid',
++        source: popup,
++        data: {type: 'stoopwatch:configuration-saved'},
++      })
++    )
++  );
++  expect(getSetup).toHaveBeenCalledTimes(count);
++  act(() =>
++    window.dispatchEvent(
++      new MessageEvent('message', {
++        origin: window.location.origin,
++        source: popup,
++        data: {type: 'stoopwatch:configuration-saved'},
++      })
++    )
++  );
++  await waitFor(() => expect(getSetup.mock.calls.length).toBeGreaterThan(count));
++});
++
++it('uses distinct command identities for successive refinements with identical guidance', async () => {
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: state()}});
++  const post = MockApiClient.addMockResponse({
++    url: endpoint,
++    method: 'POST',
++    body: {run_id: 123},
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await screen.findByRole('button', {name: 'Refine brief and plan'});
++  const field = screen.getByRole('textbox', {name: 'Additional context for Hunch'});
++  await userEvent.type(field, 'Account for retries.');
++  MockApiClient.addMockResponse({
++    url: endpoint,
++    body: {autofix: state({revision: 5, current_stage: 'refine'})},
++  });
++  await userEvent.click(screen.getByRole('button', {name: 'Refine brief and plan'}));
++  await waitFor(() => expect(field).toBeEnabled());
++  await userEvent.type(field, 'Account for retries.');
++  await userEvent.click(screen.getByRole('button', {name: 'Refine brief and plan'}));
++  await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
++  expect(post.mock.calls[0]![1].data.hunch_request_id).not.toBe(
++    post.mock.calls[1]![1].data.hunch_request_id
++  );
++  expect(post.mock.calls[0]![1].data.hunch_expected_revision).toBe(3);
++  expect(post.mock.calls[1]![1].data.hunch_expected_revision).toBe(5);
++});
++
++it('cancels through the issue-scoped endpoint with the current run revision', async () => {
++  MockApiClient.addMockResponse({
++    url: endpoint,
++    body: {
++      autofix: {
++        ...state({status: 'running', can_cancel: true, can_refine: false}),
++        status: 'processing',
++      },
++    },
++  });
++  const cancel = MockApiClient.addMockResponse({
++    url: `${endpoint.replace('autofix/', 'stoopwatch/')}cancel/`,
++    method: 'POST',
++    body: {ok: true},
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await userEvent.click(await screen.findByRole('button', {name: 'Cancel'}));
++  expect(cancel).toHaveBeenCalledWith(
++    expect.any(String),
++    expect.objectContaining({
++      data: {run_id: 123, expected_revision: 3, request_id: expect.any(String)},
++    })
++  );
++});
++
++it('does not allow a read-only issue viewer to start or refine', async () => {
++  MockApiClient.addMockResponse({
++    url: `${endpoint}setup/`,
++    body: {...setup, stoopwatch: {...setup.stoopwatch, can_write: false}},
++  });
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: state()}});
++  render(<HunchPanel group={group} project={project} />, {organization});
++  expect(await screen.findByRole('button', {name: 'New investigation'})).toBeDisabled();
++  expect(screen.getByRole('button', {name: 'Refine brief and plan'})).toBeDisabled();
++  expect(screen.getByRole('button', {name: 'Download hunch.md'})).toBeEnabled();
++});
++
++it('shows the proposed fix, verification, and evidence from the initial brief', async () => {
++  MockApiClient.addMockResponse({
++    url: endpoint,
++    body: {
++      autofix: state({
++        report: {
++          confidence: 'likely',
++          proposed_fix: ['Map declines to PaymentDeclinedError.'],
++          verification_commands: ['Run the resolver tests.'],
++          acceptance_criteria: ['Declines show an actionable message.'],
++          unknowns: ['Confirm the gateway response shape.'],
++          evidence: [
++            {
++              id: 'E1',
++              source: 'repository:resolver.ts',
++              observation: 'The catch branch rethrows the decline.',
++            },
++          ],
++        },
++      }),
++    },
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  expect(
++    await screen.findByText('Map declines to PaymentDeclinedError.')
++  ).toBeInTheDocument();
++  expect(screen.getByText('Run the resolver tests.')).toBeInTheDocument();
++  expect(screen.getByText('Confirm the gateway response shape.')).toBeInTheDocument();
++  expect(screen.getByText('The catch branch rethrows the decline.')).toBeInTheDocument();
++});
++
++it('provides a direct same-origin settings link when the popup is blocked', async () => {
++  jest.spyOn(window, 'open').mockReturnValue(null);
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await waitFor(() =>
++    expect(screen.getByRole('button', {name: 'Investigate'})).toBeEnabled()
++  );
++  await userEvent.click(screen.getByRole('button', {name: 'Settings'}));
++  expect(
++    screen.getByRole('button', {name: 'Open Hunch settings in this tab'})
++  ).toHaveAttribute(
++    'href',
++    `${window.location.origin}${settingsUrl.replace('?popup=1', '')}`
++  );
++});
++
++it('retains a continuation identity after a failed response and refresh', async () => {
++  MockApiClient.addMockResponse({url: endpoint, body: {autofix: state()}});
++  const failedPost = MockApiClient.addMockResponse({
++    url: endpoint,
++    method: 'POST',
++    statusCode: 503,
++    body: {detail: 'The service is temporarily unavailable.'},
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  await userEvent.type(
++    await screen.findByRole('textbox', {name: 'Additional context for Hunch'}),
++    'Account for retries.'
++  );
++  await userEvent.click(screen.getByRole('button', {name: 'Refine brief and plan'}));
++  await waitFor(() => expect(failedPost).toHaveBeenCalledTimes(1));
++  await waitFor(() =>
++    expect(screen.getByRole('button', {name: 'Refresh'})).toBeEnabled()
++  );
++  await userEvent.click(screen.getByRole('button', {name: 'Refresh'}));
++  const retryPost = MockApiClient.addMockResponse({
++    url: endpoint,
++    method: 'POST',
++    body: {run_id: 123},
++  });
++  await userEvent.click(
++    await screen.findByRole('button', {name: 'Refine brief and plan'})
++  );
++  await waitFor(() => expect(retryPost).toHaveBeenCalledTimes(1));
++  expect(retryPost.mock.calls[0]![1].data).toEqual(failedPost.mock.calls[0]![1].data);
++});
++
++it('continues native polling until completion delivery settles', () => {
++  expect(
++    getPollInterval({autofixState: state({delivery_pending: true}), runStarted: false})
++  ).toBeGreaterThan(0);
++  expect(
++    getPollInterval({autofixState: state({delivery_pending: false}), runStarted: false})
++  ).toBe(false);
++});
++
++it('allows a new investigation while completion delivery retries, but no same-run refinement', async () => {
++  MockApiClient.addMockResponse({
++    url: endpoint,
++    body: {
++      autofix: state({
++        delivery_pending: true,
++        can_refine: false,
++        delivery_error: {
++          kind: 'sentry_unavailable',
++          message: 'Completion delivery will retry automatically.',
++        },
++      }),
++    },
++  });
++  render(<HunchPanel group={group} project={project} />, {organization});
++  expect(await screen.findByRole('button', {name: 'New investigation'})).toBeEnabled();
++  expect(
++    screen.queryByRole('button', {name: 'Refine brief and plan'})
++  ).not.toBeInTheDocument();
++  expect(
++    screen.getByText('Completion delivery will retry automatically.')
++  ).toBeInTheDocument();
++});
+diff --git a/static/app/components/events/autofix/hunch/index.tsx b/static/app/components/events/autofix/hunch/index.tsx
+new file mode 100644
+--- /dev/null
++++ b/static/app/components/events/autofix/hunch/index.tsx
+@@ -0,0 +1,363 @@
++import {useCallback, useEffect, useRef, useState} from 'react';
++import {useQueryClient} from '@tanstack/react-query';
++
++import {Alert} from '@sentry/scraps/alert';
++import {Button, LinkButton} from '@sentry/scraps/button';
++import {Flex, Stack} from '@sentry/scraps/layout';
++import {Heading, Text} from '@sentry/scraps/text';
++import {TextArea} from '@sentry/scraps/textarea';
++
++import {getAutofixRunId} from 'sentry/components/events/autofix/autofixRunId';
++import {useAutofixSetup} from 'sentry/components/events/autofix/useAutofixSetup';
++import {
++  explorerAutofixApiOptions,
++  getAutofixArtifactFromSection,
++  getOrderedAutofixSections,
++  isRootCauseSection,
++  isSolutionSection,
++  useExplorerAutofix,
++} from 'sentry/components/events/autofix/useExplorerAutofix';
++import {RootCauseCard} from 'sentry/components/events/autofix/v3/rootCauseCard';
++import {SolutionCard} from 'sentry/components/events/autofix/v3/solutionCard';
++import {Placeholder} from 'sentry/components/placeholder';
++import {t} from 'sentry/locale';
++import type {Group} from 'sentry/types/group';
++import type {Project} from 'sentry/types/project';
++import {useApi} from 'sentry/utils/useApi';
++import {useOrganization} from 'sentry/utils/useOrganization';
++import {useUser} from 'sentry/utils/useUser';
++import {makeSeerLocation} from 'sentry/views/issueDetails/autofix/utils';
++import {SectionKey} from 'sentry/views/issueDetails/context';
++import {SidebarFoldSection} from 'sentry/views/issueDetails/foldSection';
++
++import {HunchBriefDetails} from './briefDetails';
++import {errorMessage, hunchState} from './state';
++
++interface Props {
++  group: Group;
++  project: Project;
++}
++
++export function HunchSidebar({group}: Props) {
++  const organization = useOrganization();
++  return (
++    <SidebarFoldSection
++      title={t('Hunch')}
++      sectionKey={SectionKey.SEER}
++      preventCollapse={false}
++      initialCollapse={false}
++    >
++      <Stack gap="md">
++        <Text>
++          {t('Investigate this issue and prepare a proposed fix for your coding agent.')}
++        </Text>
++        <LinkButton to={makeSeerLocation({organization, groupId: group.id})}>
++          {t('Open Hunch')}
++        </LinkButton>
++      </Stack>
++    </SidebarFoldSection>
++  );
++}
++
++export function HunchPanel({group, project}: Props) {
++  const user = useUser();
++  const pendingRequest = useRef<{id: string; key: string} | null>(null);
++  const organization = useOrganization();
++  const api = useApi();
++  const queryClient = useQueryClient();
++  const autofix = useExplorerAutofix(group);
++  const setupQuery = useAutofixSetup({groupId: group.id});
++  const setup = setupQuery.data?.stoopwatch;
++  const refetchSetup = setupQuery.refetch;
++  const state = hunchState(autofix.runState?.blocks ?? []);
++  const [instruction, setInstruction] = useState('');
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const [settingsFallback, setSettingsFallback] = useState<string | null>(null);
++  const [popup, setPopup] = useState<Window | null>(null);
++  const base = `/organizations/${organization.slug}/issues/${group.id}/stoopwatch/`;
++  const refresh = useCallback(async () => {
++    await Promise.all([
++      refetchSetup(),
++      queryClient.invalidateQueries({
++        queryKey: explorerAutofixApiOptions(organization.slug, group.id).queryKey,
++      }),
++    ]);
++  }, [refetchSetup, queryClient, organization.slug, group.id]);
++
++  useEffect(() => {
++    if (!popup) {
++      return;
++    }
++    const onMessage = (event: MessageEvent) => {
++      if (
++        event.origin === window.location.origin &&
++        event.source === popup &&
++        event.data?.type === 'stoopwatch:configuration-saved'
++      ) {
++        void refresh();
++      }
++    };
++    window.addEventListener('message', onMessage);
++    const timer = window.setInterval(() => {
++      if (popup.closed) {
++        setPopup(null);
++        void refresh();
++      }
++    }, 500);
++    return () => {
++      window.removeEventListener('message', onMessage);
++      window.clearInterval(timer);
++    };
++  }, [popup, refresh]);
++
++  function settings() {
++    const url = new URL(
++      setup?.settings_url ??
++        `/stoopwatch/${organization.slug}/projects/${project.id}/settings/?popup=1`,
++      window.location.origin
++    );
++    if (url.origin !== window.location.origin) {
++      setError(t('The settings URL must use this Sentry host.'));
++      return;
++    }
++    url.searchParams.set('popup', '1');
++    const opened = window.open(
++      url.href,
++      `hunch-settings-${organization.id}-${project.id}`,
++      'popup,width=1100,height=850'
++    );
++    if (opened) {
++      setSettingsFallback(null);
++      setPopup(opened);
++      opened.focus();
++    } else {
++      url.searchParams.delete('popup');
++      setSettingsFallback(url.href);
++      setError(t('The settings popup was blocked. Open settings using the link below.'));
++    }
++  }
++
++  async function perform(action: 'start' | 'refine' | 'retry' | 'cancel' | 'download') {
++    setBusy(true);
++    setError(null);
++    try {
++      if (action === 'download' && state) {
++        const content = await api.requestPromise(`${base}brief/`, {
++          method: 'POST',
++          data: {run_id: state.run_id},
++          headers: {Accept: 'text/markdown'},
++        });
++        if (typeof content !== 'string') {
++          setError(
++            t('Sentry returned an invalid Markdown brief. Refresh and try again.')
++          );
++          setBusy(false);
++          return;
++        }
++        const url = URL.createObjectURL(
++          new Blob([content], {type: 'text/markdown;charset=utf-8'})
++        );
++        const link = document.createElement('a');
++        link.href = url;
++        link.download = 'hunch.md';
++        document.body.append(link);
++        link.click();
++        link.remove();
++        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
++      } else if (action === 'cancel' && state) {
++        await api.requestPromise(`${base}cancel/`, {
++          method: 'POST',
++          data: {
++            run_id: state.run_id,
++            request_id: crypto.randomUUID(),
++            expected_revision: state.revision,
++          },
++        });
++      } else {
++        const stage =
++          action === 'refine' || (action === 'retry' && state?.current_stage === 'refine')
++            ? 'solution'
++            : 'root_cause';
++        const requestKey = JSON.stringify([
++          stage,
++          state?.run_id,
++          state?.revision,
++          instruction.trim(),
++        ]);
++        if (pendingRequest.current?.key !== requestKey) {
++          pendingRequest.current = {key: requestKey, id: crypto.randomUUID()};
++        }
++        await autofix.startStep(stage, {
++          ...(action === 'start' ? {} : {runId: getAutofixRunId(autofix.runState)}),
++          userContext: instruction.trim() || undefined,
++          ...(action !== 'start' && state
++            ? {hunchRequest: {id: pendingRequest.current.id, revision: state.revision}}
++            : {}),
++        });
++        pendingRequest.current = null;
++        setInstruction('');
++      }
++      await refresh();
++    } catch (failure) {
++      setError(errorMessage(failure));
++    }
++    setBusy(false);
++  }
++
++  const active =
++    state?.status === 'queued' ||
++    state?.status === 'running' ||
++    (autofix.isPolling && !state?.delivery_pending);
++  const writable = setup?.can_write === true;
++  const sections = getOrderedAutofixSections(autofix.runState).filter(
++    section =>
++      (isRootCauseSection(section) || isSolutionSection(section)) &&
++      (section.status === 'processing' || getAutofixArtifactFromSection(section))
++  );
++
++  return (
++    <Stack gap="lg" padding="lg" data-test-id="hunch-panel">
++      <Flex align="center" justify="between" wrap="wrap" gap="md">
++        <Heading as="h2">{t('Hunch')}</Heading>
++        <Flex gap="sm">
++          <Button onClick={settings}>{t('Settings')}</Button>
++          <Button onClick={() => void refresh()} disabled={busy}>
++            {t('Refresh')}
++          </Button>
++        </Flex>
++      </Flex>
++      <Text variant="muted">
++        {t(
++          'Investigation and a proposed fix from Stoopwatch. Hunch does not edit source, execute tests, or create pull requests.'
++        )}
++      </Text>
++      {(setupQuery.isPending || autofix.isLoading) && <Placeholder height="5rem" />}
++      {setupQuery.isError && (
++        <Alert variant="danger">
++          {t('Hunch setup could not be loaded. Check the connection and refresh.')}
++        </Alert>
++      )}
++      {autofix.isError && (
++        <Alert variant="danger">
++          {t('The investigation could not be loaded. Refresh to retry.')}
++        </Alert>
++      )}
++      {!setupQuery.isPending && !setupQuery.isError && !setup && (
++        <Alert variant="warning">
++          {t(
++            'This Sentry installation needs the matching Stoopwatch shim before Hunch can run.'
++          )}
++        </Alert>
++      )}
++      {setup?.problems.map(problem => (
++        <Alert key={problem.code} variant="warning">
++          {problem.message}
++        </Alert>
++      ))}
++      {error && <Alert variant="danger">{error}</Alert>}
++      {settingsFallback && (
++        <LinkButton href={settingsFallback}>
++          {t('Open Hunch settings in this tab')}
++        </LinkButton>
++      )}
++      {state?.delivery_error?.message && (
++        <Alert variant="warning">{state.delivery_error.message}</Alert>
++      )}
++      {state?.error?.message && <Alert variant="danger">{state.error.message}</Alert>}
++      {state && (
++        <Text role="status" aria-live="polite">
++          {t('Investigation status: %s', state.status)}
++          {state.delivery_pending && t(' — saving the result to Sentry…')}
++        </Text>
++      )}
++      {state?.brief_available && state.status !== 'completed' && (
++        <Alert variant="info">
++          {t(
++            'The findings and download below are from the latest completed brief. The current stage has not produced a replacement.'
++          )}
++        </Alert>
++      )}
++      {sections.map(section =>
++        isRootCauseSection(section) ? (
++          <RootCauseCard
++            key={`root-${section.blocks[0]?.id}`}
++            autofix={autofix}
++            section={section}
++            groupId={group.id}
++            readOnly
++          />
++        ) : (
++          <SolutionCard
++            key={`plan-${section.blocks[0]?.id}`}
++            autofix={autofix}
++            section={section}
++            readOnly
++          />
++        )
++      )}
++      {state?.report && (
++        <HunchBriefDetails
++          report={state.report}
++          showProposedFix={!sections.some(isSolutionSection)}
++        />
++      )}
++      {!writable && setup && (
++        <Text variant="muted">
++          {t(
++            'You can view this investigation. Write access to this issue is required to start or change it.'
++          )}
++        </Text>
++      )}
++      {writable && (
++        <TextArea
++          aria-label={t('Additional context for Hunch')}
++          placeholder={t('Add context or describe what should change in the brief.')}
++          value={instruction}
++          onChange={event => setInstruction(event.target.value)}
++          disabled={busy || active}
++          rows={3}
++          autosize
++        />
++      )}
++      <Flex gap="sm" wrap="wrap">
++        <Button
++          variant="primary"
++          disabled={busy || active || !writable || !setup?.ready}
++          onClick={() => void perform('start')}
++        >
++          {state ? t('New investigation') : t('Investigate')}
++        </Button>
++        {state?.can_refine && (
++          <Button
++            disabled={busy || active || !writable || !setup?.ready}
++            onClick={() => void perform('refine')}
++          >
++            {t('Refine brief and plan')}
++          </Button>
++        )}
++        {state?.status === 'failed' &&
++          !state.delivery_pending &&
++          state.owner_user_id === Number(user.id) &&
++          writable && (
++            <Button
++              disabled={busy || !setup?.ready}
++              onClick={() => void perform('retry')}
++            >
++              {t('Retry failed stage')}
++            </Button>
++          )}
++        {state?.can_cancel && (
++          <Button disabled={busy || !writable} onClick={() => void perform('cancel')}>
++            {t('Cancel')}
++          </Button>
++        )}
++        {state?.brief_available && (
++          <Button disabled={busy} onClick={() => void perform('download')}>
++            {t('Download hunch.md')}
++          </Button>
++        )}
++      </Flex>
++    </Stack>
++  );
++}
+diff --git a/static/app/components/events/autofix/hunch/state.ts b/static/app/components/events/autofix/hunch/state.ts
+new file mode 100644
+--- /dev/null
++++ b/static/app/components/events/autofix/hunch/state.ts
+@@ -0,0 +1,65 @@
++import type {Block} from 'sentry/views/seerExplorer/types';
++import {collectArtifacts} from 'sentry/views/seerExplorer/utils';
++
++export interface HunchSetup {
++  can_write: boolean;
++  enabled: boolean;
++  problems: Array<{code: string; message: string}>;
++  ready: boolean;
++  settings_url: string;
++}
++
++export interface HunchState {
++  brief_available: boolean;
++  can_cancel: boolean;
++  can_refine: boolean;
++  current_stage: 'investigate' | 'refine';
++  delivery_pending: boolean;
++  owner_user_id: number;
++  revision: number;
++  run_id: number;
++  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
++  delivery_error?: {kind: string; message: string} | null;
++  error?: {kind: string; message: string} | null;
++  report?: {
++    acceptance_criteria: string[];
++    confidence: string;
++    evidence: Array<{id: string; observation: string; source: string}>;
++    proposed_fix: string[];
++    unknowns: string[];
++    verification_commands: string[];
++  } | null;
++}
++
++/** Use the existing native artifact transport; no second browser run store. */
++export function hunchState(blocks: Block[]): HunchState | null {
++  const data = collectArtifacts(blocks).findLast(
++    artifact => artifact.key === 'hunch'
++  )?.data;
++  if (
++    !data ||
++    typeof data.run_id !== 'number' ||
++    typeof data.revision !== 'number' ||
++    !['queued', 'running', 'completed', 'failed', 'cancelled'].includes(
++      String(data.status)
++    ) ||
++    !['investigate', 'refine'].includes(String(data.current_stage)) ||
++    typeof data.brief_available !== 'boolean' ||
++    typeof data.owner_user_id !== 'number' ||
++    typeof data.delivery_pending !== 'boolean' ||
++    typeof data.can_refine !== 'boolean' ||
++    typeof data.can_cancel !== 'boolean'
++  ) {
++    return null;
++  }
++  return data as unknown as HunchState;
++}
++
++export function errorMessage(error: unknown): string {
++  const body = (error as {responseJSON?: {detail?: unknown; message?: unknown}})
++    ?.responseJSON;
++  const message = body?.message ?? body?.detail;
++  return typeof message === 'string'
++    ? message
++    : 'Hunch could not complete the request. Refresh and try again.';
++}
+diff --git a/static/app/components/events/autofix/useAutofixSetup.tsx b/static/app/components/events/autofix/useAutofixSetup.tsx
+--- a/static/app/components/events/autofix/useAutofixSetup.tsx
++++ b/static/app/components/events/autofix/useAutofixSetup.tsx
+@@ -4,6 +4,8 @@
+ import {apiOptions} from 'sentry/utils/api/apiOptions';
+ import type {ApiQueryKey} from 'sentry/utils/api/apiQueryKey';
+ import {useOrganization} from 'sentry/utils/useOrganization';
++
++import type {HunchSetup} from './hunch/state';
+ 
+ export interface AutofixSetupResponse {
+   billing: {
+@@ -14,6 +16,7 @@
+     reason: string | null;
+   };
+   seerReposLinked: boolean;
++  stoopwatch?: HunchSetup;
+ }
+ 
+ export function autofixSetupApiOptions({
+@@ -57,6 +60,7 @@
+   return {
+     data: queryData.data,
+     isPending: queryData.isPending,
++    isError: queryData.isError,
+     refetch: queryData.refetch,
+     canStartAutofix: Boolean(queryData.data?.integration.ok),
+     hasAutofixQuota: Boolean(queryData.data?.billing?.hasAutofixQuota),
+diff --git a/static/app/components/events/autofix/useExplorerAutofix.tsx b/static/app/components/events/autofix/useExplorerAutofix.tsx
+--- a/static/app/components/events/autofix/useExplorerAutofix.tsx
++++ b/static/app/components/events/autofix/useExplorerAutofix.tsx
+@@ -371,7 +371,10 @@
+     autofixState.status === 'processing' ||
+     autofixState.blocks.some(block => block.loading) ||
+     anyPRCreating ||
+-    anyCodingAgentsRunning
++    anyCodingAgentsRunning ||
++    collectArtifacts(autofixState.blocks).some(
++      artifact => artifact.key === 'hunch' && artifact.data?.delivery_pending === true
++    )
+   );
+ };
+ 
+@@ -863,6 +866,7 @@
+     data: apiData,
+     isFetching,
+     isPending,
++    isError,
+   } = useQuery({
+     ...explorerAutofixApiOptions(orgSlug, groupId),
+     retry: false,
+@@ -886,6 +890,8 @@
+     async (
+       step: AutofixExplorerStep,
+       startStepOptions?: {
++        /** Idempotent continuation identity for the optional Hunch adapter. */
++        hunchRequest?: {id: string; revision: number};
+         /**
+          * The index of the block to start the step. If specified, existing blocks from this index onwards is reset.
+          */
+@@ -911,6 +917,11 @@
+ 
+         if (defined(startStepOptions?.runId)) {
+           Object.assign(data, continueRunData(startStepOptions.runId));
++        }
++
++        if (startStepOptions?.hunchRequest) {
++          data.hunch_request_id = startStepOptions.hunchRequest.id;
++          data.hunch_expected_revision = startStepOptions.hunchRequest.revision;
+         }
+ 
+         if (startStepOptions?.userContext) {
+@@ -1217,6 +1228,7 @@
+      * Current autofix run state, or null if no run exists.
+      */
+     runState,
++    ...(isError ? {isError: true} : {}),
+     /**
+      * Formatted markdown for LLM prompts
+      */
+diff --git a/static/app/components/events/autofix/v3/drawer.tsx b/static/app/components/events/autofix/v3/drawer.tsx
+--- a/static/app/components/events/autofix/v3/drawer.tsx
++++ b/static/app/components/events/autofix/v3/drawer.tsx
+@@ -1,9 +1,12 @@
+ import {Stack} from '@sentry/scraps/layout';
+ 
++import {HunchPanel} from 'sentry/components/events/autofix/hunch';
+ import {Placeholder} from 'sentry/components/placeholder';
+ import type {Group} from 'sentry/types/group';
+ import type {Project} from 'sentry/types/project';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {useAutoScroll} from 'sentry/utils/useAutoScroll';
++import {useOrganization} from 'sentry/utils/useOrganization';
+ 
+ import {SeerDrawerBody} from './body';
+ import {SeerDrawerContent} from './content';
+@@ -16,7 +19,16 @@
+   project: Project;
+ }
+ 
+-export function SeerDrawer({group, project}: SeerDrawerProps) {
++export function SeerDrawer(props: SeerDrawerProps) {
++  const organization = useOrganization();
++  return isHunchEnabled(organization) ? (
++    <HunchPanel {...props} />
++  ) : (
++    <HostedSeerDrawer {...props} />
++  );
++}
++
++function HostedSeerDrawer({group, project}: SeerDrawerProps) {
+   const {
+     aiConfig,
+     autofix,
+diff --git a/static/app/components/events/autofix/v3/rootCauseCard.tsx b/static/app/components/events/autofix/v3/rootCauseCard.tsx
+--- a/static/app/components/events/autofix/v3/rootCauseCard.tsx
++++ b/static/app/components/events/autofix/v3/rootCauseCard.tsx
+@@ -34,9 +34,15 @@
+   autofix: ReturnType<typeof useExplorerAutofix>;
+   groupId: string;
+   section: AutofixSection;
++  readOnly?: boolean;
+ }
+ 
+-export function RootCauseCard({autofix, groupId, section}: RootCauseCardProps) {
++export function RootCauseCard({
++  autofix,
++  groupId,
++  section,
++  readOnly = false,
++}: RootCauseCardProps) {
+   const artifact = useMemo(() => {
+     const sectionArtifact = getAutofixArtifactFromSection(section);
+     return isRootCauseArtifact(sectionArtifact) ? sectionArtifact : null;
+@@ -86,7 +92,7 @@
+           : undefined
+       }
+       // Single runs reject step restarts; people redo the root cause by replying in the chat.
+-      allowReset={!isSingleRunAutofix(autofix.runState)}
++      allowReset={!readOnly && !isSingleRunAutofix(autofix.runState)}
+       onReset={canReset ? (rethinkInChat ?? (() => setShouldShowReset(true))) : undefined}
+       resetInChat={defined(rethinkInChat)}
+     >
+diff --git a/static/app/components/events/autofix/v3/solutionCard.tsx b/static/app/components/events/autofix/v3/solutionCard.tsx
+--- a/static/app/components/events/autofix/v3/solutionCard.tsx
++++ b/static/app/components/events/autofix/v3/solutionCard.tsx
+@@ -28,9 +28,10 @@
+ interface SolutionCardProps {
+   autofix: ReturnType<typeof useExplorerAutofix>;
+   section: AutofixSection;
++  readOnly?: boolean;
+ }
+ 
+-export function SolutionCard({autofix, section}: SolutionCardProps) {
++export function SolutionCard({autofix, section, readOnly = false}: SolutionCardProps) {
+   const artifact = useMemo(() => {
+     const sectionArtifact = getAutofixArtifactFromSection(section);
+     return isSolutionArtifact(sectionArtifact) ? sectionArtifact : null;
+@@ -64,7 +65,7 @@
+           ? () => copy(markdown, {successMessage: t('Copied to clipboard.')})
+           : undefined
+       }
+-      allowReset
++      allowReset={!readOnly}
+       onReset={canReset ? (rethinkInChat ?? (() => setShouldShowReset(true))) : undefined}
+       resetInChat={defined(rethinkInChat)}
+     >
+diff --git a/static/app/types/system.tsx b/static/app/types/system.tsx
+--- a/static/app/types/system.tsx
++++ b/static/app/types/system.tsx
+@@ -216,6 +216,7 @@
+     api_host: string;
+     id: string;
+   };
++  stoopwatchEnabled?: boolean;
+ }
+ 
+ export interface Broadcast {
+diff --git a/static/app/utils/seer/stoopwatch.ts b/static/app/utils/seer/stoopwatch.ts
+new file mode 100644
+--- /dev/null
++++ b/static/app/utils/seer/stoopwatch.ts
+@@ -0,0 +1,7 @@
++import {ConfigStore} from 'sentry/stores/configStore';
++import type {Organization} from 'sentry/types/organization';
++
++/** A deployment opt-in for Hunch only; hosted AI features keep their own gates. */
++export function isHunchEnabled(organization: Pick<Organization, 'hideAiFeatures'>) {
++  return ConfigStore.get('stoopwatchEnabled') === true && !organization.hideAiFeatures;
++}
+diff --git a/static/app/views/issueDetails/autofix/context.tsx b/static/app/views/issueDetails/autofix/context.tsx
+--- a/static/app/views/issueDetails/autofix/context.tsx
++++ b/static/app/views/issueDetails/autofix/context.tsx
+@@ -3,6 +3,8 @@
+ import {useSeerPanel} from 'sentry/components/events/autofix/v3/useSeerPanel';
+ import type {Group} from 'sentry/types/group';
+ import type {Project} from 'sentry/types/project';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
++import {useOrganization} from 'sentry/utils/useOrganization';
+ 
+ type AutofixPanelValue = ReturnType<typeof useSeerPanel>;
+ 
+@@ -25,6 +27,26 @@
+   group: Group;
+   project: Project;
+ }) {
++  const organization = useOrganization();
++  if (isHunchEnabled(organization)) {
++    return children;
++  }
++  return (
++    <HostedAutofixPanelProvider group={group} project={project}>
++      {children}
++    </HostedAutofixPanelProvider>
++  );
++}
++
++function HostedAutofixPanelProvider({
++  children,
++  group,
++  project,
++}: {
++  children: ReactNode;
++  group: Group;
++  project: Project;
++}) {
+   const panel = useSeerPanel({group, project});
+   return <AutofixPanelContext value={panel}>{children}</AutofixPanelContext>;
+ }
+diff --git a/static/app/views/issueDetails/autofix/index.tsx b/static/app/views/issueDetails/autofix/index.tsx
+--- a/static/app/views/issueDetails/autofix/index.tsx
++++ b/static/app/views/issueDetails/autofix/index.tsx
+@@ -1,6 +1,7 @@
+ import {Stack} from '@sentry/scraps/layout';
+ 
+ import {AnalyticsArea} from 'sentry/components/analyticsArea';
++import {HunchPanel} from 'sentry/components/events/autofix/hunch';
+ import {useOrganizationSeerSetup} from 'sentry/components/events/autofix/useOrganizationSeerSetup';
+ import {
+   AutofixSetupCard,
+@@ -16,6 +17,7 @@
+ import type {Group} from 'sentry/types/group';
+ import type {Project} from 'sentry/types/project';
+ import {areAiFeaturesAllowed} from 'sentry/utils/seer/areAiFeaturesAllowed';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {useOrganization} from 'sentry/utils/useOrganization';
+ import {useGroupData} from 'sentry/views/issueDetails/groupDataContext';
+ import {useGroupDetailsRoute} from 'sentry/views/issueDetails/useGroupDetailsRoute';
+@@ -32,6 +34,14 @@
+   const organization = useOrganization();
+   const {group, project} = useGroupData();
+   const {baseUrl} = useGroupDetailsRoute();
++
++  if (isHunchEnabled(organization)) {
++    return (
++      <SentryDocumentTitle title={t('Hunch')} orgSlug={organization.slug}>
++        <HunchPanel group={group} project={project} />
++      </SentryDocumentTitle>
++    );
++  }
+ 
+   // The same three conditions the Seer drawer refuses to open under. Sending
+   // people back to the issue keeps a shared or bookmarked URL from dead-ending.
+diff --git a/static/app/views/issueDetails/autofix/utils.tsx b/static/app/views/issueDetails/autofix/utils.tsx
+--- a/static/app/views/issueDetails/autofix/utils.tsx
++++ b/static/app/views/issueDetails/autofix/utils.tsx
+@@ -2,6 +2,7 @@
+ import omit from 'lodash/omit';
+ 
+ import type {Organization} from 'sentry/types/organization';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+ import {Tab, TabPaths} from 'sentry/views/issueDetails/types';
+ 
+@@ -10,7 +11,9 @@
+ const SEER_QUERY_PARAMS = ['seerDrawer', 'seerDrawerAction'];
+ 
+ export function hasAutofixPage(organization: Organization) {
+-  return organization.features.includes(AUTOFIX_PAGE_FEATURE);
++  return (
++    isHunchEnabled(organization) || organization.features.includes(AUTOFIX_PAGE_FEATURE)
++  );
+ }
+ 
+ export function makeSeerPathname(organization: Organization, groupId: string) {
+diff --git a/static/app/views/issueDetails/eventNavigation/index.tsx b/static/app/views/issueDetails/eventNavigation/index.tsx
+--- a/static/app/views/issueDetails/eventNavigation/index.tsx
++++ b/static/app/views/issueDetails/eventNavigation/index.tsx
+@@ -29,6 +29,7 @@
+ import {parseLinkHeader} from 'sentry/utils/parseLinkHeader';
+ import {useReplayCountForIssues} from 'sentry/utils/replayCount/useReplayCountForIssues';
+ import {areAiFeaturesAllowed} from 'sentry/utils/seer/areAiFeaturesAllowed';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {useLocation} from 'sentry/utils/useLocation';
+ import {useOrganization} from 'sentry/utils/useOrganization';
+ import {hasDatasetSelector} from 'sentry/views/dashboards/utils';
+@@ -102,7 +103,8 @@
+   // `autofix-page` rolls out with Seer, so the orgs that hide AI keep the
+   // dropdown rather than getting the tab list ahead of everyone else.
+   const showContentTabs =
+-    hasAutofixPage(organization) && areAiFeaturesAllowed(organization);
++    hasAutofixPage(organization) &&
++    (isHunchEnabled(organization) || areAiFeaturesAllowed(organization));
+ 
+   // Autofix does not run on some issue types or on sample events, so those
+   // issues get the tab list without an Autofix tab.
+@@ -143,7 +145,7 @@
+     [Tab.REPLAYS]: t('Replays'),
+     [Tab.ATTACHMENTS]: t('Attachments'),
+     [Tab.USER_FEEDBACK]: t('Feedback'),
+-    [Tab.AUTOFIX]: t('Autofix'),
++    [Tab.AUTOFIX]: isHunchEnabled(organization) ? t('Hunch') : t('Autofix'),
+   };
+ 
+   const contentTabs: ContentTab[] = [
+diff --git a/static/app/views/issueDetails/sidebar/autofixSection.tsx b/static/app/views/issueDetails/sidebar/autofixSection.tsx
+--- a/static/app/views/issueDetails/sidebar/autofixSection.tsx
++++ b/static/app/views/issueDetails/sidebar/autofixSection.tsx
+@@ -7,6 +7,7 @@
+ import {Text} from '@sentry/scraps/text';
+ 
+ import {getAutofixRunId} from 'sentry/components/events/autofix/autofixRunId';
++import {HunchSidebar} from 'sentry/components/events/autofix/hunch';
+ import {
+   type AutofixSection,
+   explorerAutofixApiOptions,
+@@ -50,6 +51,7 @@
+ import {defined} from 'sentry/utils/defined';
+ import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
+ import {useRouteAnalyticsParams} from 'sentry/utils/routeAnalytics/useRouteAnalyticsParams';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {useOrganization} from 'sentry/utils/useOrganization';
+ import {SectionKey} from 'sentry/views/issueDetails/context';
+ import {SidebarFoldSection} from 'sentry/views/issueDetails/foldSection';
+@@ -69,7 +71,16 @@
+   project: Project;
+ }
+ 
+-export function AutofixSection({group, project}: AutofixSectionProps) {
++export function AutofixSection(props: AutofixSectionProps) {
++  const organization = useOrganization();
++  return isHunchEnabled(organization) ? (
++    <HunchSidebar {...props} />
++  ) : (
++    <HostedAutofixSection {...props} />
++  );
++}
++
++function HostedAutofixSection({group, project}: AutofixSectionProps) {
+   const organization = useOrganization();
+   const aiConfig = useAiConfig(group, project);
+   const isOnAutofixTab = useCurrentTab() === Tab.AUTOFIX;
+diff --git a/static/app/views/issueDetails/sidebar/seerDrawer.tsx b/static/app/views/issueDetails/sidebar/seerDrawer.tsx
+--- a/static/app/views/issueDetails/sidebar/seerDrawer.tsx
++++ b/static/app/views/issueDetails/sidebar/seerDrawer.tsx
+@@ -8,6 +8,7 @@
+ import type {Group} from 'sentry/types/group';
+ import type {Project} from 'sentry/types/project';
+ import {areAiFeaturesAllowed} from 'sentry/utils/seer/areAiFeaturesAllowed';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {normalizeUrl} from 'sentry/utils/url/normalizeUrl';
+ import {useLocation} from 'sentry/utils/useLocation';
+ import {useNavigate} from 'sentry/utils/useNavigate';
+@@ -28,7 +29,7 @@
+   const location = useLocation();
+ 
+   const openSeerDrawer = useCallback(() => {
+-    if (!areAiFeaturesAllowed(organization)) {
++    if (!isHunchEnabled(organization) && !areAiFeaturesAllowed(organization)) {
+       return;
+     }
+ 
+@@ -46,7 +47,7 @@
+       `/organizations/${organization.slug}/issues/${group.id}/`
+     );
+     openDrawer(() => <SeerDrawer group={group} project={project} />, {
+-      ariaLabel: t('Seer drawer'),
++      ariaLabel: isHunchEnabled(organization) ? t('Hunch') : t('Seer drawer'),
+       drawerKey: 'seer-autofix-drawer',
+       drawerWidth: '80%',
+       drawerMaxWidth: '1600px',
+diff --git a/static/app/views/issueDetails/sidebar/sidebar.tsx b/static/app/views/issueDetails/sidebar/sidebar.tsx
+--- a/static/app/views/issueDetails/sidebar/sidebar.tsx
++++ b/static/app/views/issueDetails/sidebar/sidebar.tsx
+@@ -14,6 +14,7 @@
+ import {DemoTourStep, SharedTourElement} from 'sentry/utils/demoMode/demoTours';
+ import {getConfigForIssueType} from 'sentry/utils/issueTypeConfig';
+ import {areAiFeaturesAllowed} from 'sentry/utils/seer/areAiFeaturesAllowed';
++import {isHunchEnabled} from 'sentry/utils/seer/stoopwatch';
+ import {useOrganization} from 'sentry/utils/useOrganization';
+ import {useUser} from 'sentry/utils/useUser';
+ import {ActivitySection} from 'sentry/views/issueDetails/activitySection';
+@@ -63,7 +64,8 @@
+   const hasSeerFeatures =
+     areAiFeaturesAllowed(organization) &&
+     (issueTypeConfig.issueSummary.enabled || issueTypeConfig.autofix);
+-  const showSeerSection = hasSeerFeatures || issueTypeConfig.resources;
++  const showSeerSection =
++    isHunchEnabled(organization) || hasSeerFeatures || issueTypeConfig.resources;
+ 
+   if (!shouldDisplaySidebar) {
+     return null;

@@ -85,7 +85,7 @@ def request(tmp_path: Path, url: str, **kwargs) -> AgentRequest:
     return AgentRequest(stage="investigate", prompt="Investigate the fixture and prepare a proposed fix.",
                         workspace=workspace, state_dir=tmp_path / "state",
                         model={"model": "fixture-tool-model", "provider": "openai", "base_url": url,
-                               "api_key": "fixture-model-secret", "context_window": 128000, "output_limit": 16384,
+                               "credentials": {"api_key": "fixture-model-secret"}, "context_window": 128000, "output_limit": 16384,
                                "output_validation_retries": 0},
                         **kwargs)
 

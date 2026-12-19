@@ -116,7 +116,7 @@ async def test_service_uses_environment_settings_with_existing_safe_reporting(mo
     monkeypatch.setenv("STOOPWATCH_RELEASE", "stoopwatch@test")
     monkeypatch.setenv("SENTRY_DSN", "https://unused@example.invalid/1")
     monkeypatch.setenv("STOOPWATCH_DATABASE_URL", "postgresql://unused@127.0.0.1/unused")
-    for name in ("SEER_API_SHARED_SECRET", "SCM_RPC_SHARED_SECRET", "STOOPWATCH_GIT_PRIVATE_KEY"):
+    for name in ("SEER_API_SHARED_SECRET", "SEER_RPC_SHARED_SECRET", "SCM_RPC_SHARED_SECRET", "STOOPWATCH_GIT_PRIVATE_KEY"):
         monkeypatch.setenv(name, "fixture-infrastructure-secret")
     monkeypatch.setattr("stoopwatch.server.GitSigner", lambda _: object())
     reporter = SimpleNamespace(init=Mock(), capture_event=Mock(), flush=Mock())

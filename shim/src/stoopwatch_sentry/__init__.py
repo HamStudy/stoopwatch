@@ -1,1 +1,1 @@
-"""Sentry runtime composition package; it does not alter upstream modules."""
+"""Native Sentry integration for the independently branded Hunch assistant."""

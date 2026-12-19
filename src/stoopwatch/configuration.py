@@ -25,7 +25,7 @@ CREDENTIAL_FIELDS = {"api_key", "apikey", "authorization", "proxy_authorization"
 
 
 def public_options(value):
-    """Defense in depth for legacy deployment options, which predate UI validation."""
+    """Keep secret-shaped options out of public configuration responses."""
     sensitive = CREDENTIAL_FIELDS | {field["name"] for provider in provider_catalog()
         for mode in provider["auth_modes"] for field in mode["fields"]}
 
@@ -67,7 +67,6 @@ class ProfileDraft(OrganizationRequest):
     name: ProfileName | None = None
     expected_revision: StrictInt = Field(default=0, ge=0)
     profile: ModelOptions | None = None
-    api_key: SecretStr | None = None
     credentials: dict[str, SecretStr] = Field(default_factory=dict)
     clear_credentials: list[str] = Field(default_factory=list)
 
@@ -145,9 +144,9 @@ class SettingsCipher:
             payload = json.loads(fernet.decrypt(ciphertext))
             if payload["organization_id"] != organization_id or payload["name"] != name:
                 raise ValueError("Mismatched credential identity")
-            # Old rows contain one API key. Read them without migration; their
-            # next successful save writes the versioned multi-field envelope.
-            values = payload.get("credentials") if payload.get("version") == 2 else {"api_key": payload["api_key"]}
+            if payload.get("version") != 2:
+                raise ValueError("Unsupported credential envelope")
+            values = payload["credentials"]
             if (not isinstance(values, dict) or any(not isinstance(key, str) or not key
                     or not isinstance(value, str) or not value for key, value in values.items())):
                 raise ValueError("Invalid credential envelope")
@@ -178,7 +177,7 @@ class Configuration:
 
     @staticmethod
     def _options(profile):
-        return ModelOptions.model_validate(profile.model_dump(exclude={"api_key", "credentials"}))
+        return ModelOptions.model_validate(profile.model_dump(exclude={"credentials"}))
 
     async def project(self, scope) -> ProjectPolicy:
         async with self.store.configuration.session(scope.organization_id) as session:
@@ -198,26 +197,20 @@ class Configuration:
         if not row:
             raise StoopwatchError("configuration", "The selected model profile is no longer available")
         return ModelOptions.model_validate(row["profile"]), self.cipher.decrypt(
-            organization_id, name, row["encrypted_api_key"])
+            organization_id, name, row["encrypted_credentials"])
 
     @staticmethod
     def _public_profile(row):
-        fields = row.get("credential_fields")
-        if fields is None:
-            fields = ["api_key"] if row["encrypted_api_key"] else []
         return {"name": row["name"], "source": "database", "revision": row["revision"],
                 "profile": public_options(ModelOptions.model_validate(row["profile"]).model_dump(mode="json")),
-                "api_key_configured": "api_key" in fields, "credential_fields": fields}
+                "credential_fields": row["credential_fields"]}
 
     async def _profiles(self, session):
         profiles = {}
         for name, profile in self.settings.profiles.items():
-            fields = set(getattr(profile, "credentials", {}))
-            if profile.api_key is not None:
-                fields.add("api_key")
             profiles[name] = {"name": name, "source": "deployment", "revision": 0,
                 "profile": public_options(self._options(profile).model_dump(mode="json")),
-                "api_key_configured": "api_key" in fields, "credential_fields": sorted(fields)}
+                "credential_fields": sorted(profile.credentials)}
         for row in await session.profiles():
             if row["name"] not in profiles:
                 profiles[row["name"]] = self._public_profile(row)
@@ -235,7 +228,7 @@ class Configuration:
         deployment = self.settings.profiles.get(payload.name)
         if deployment:
             if (payload.profile is not None or payload.credentials or payload.clear_credentials
-                    or payload.api_key is not None or payload.expected_revision != 0):
+                    or payload.expected_revision != 0):
                 raise StoopwatchError("forbidden", "Deployment credentials can only test their unchanged deployment profile")
             return self._options(deployment), resolve_profile_credentials(deployment, self.secret_base)
         row = await session.profile(payload.name) if payload.name else None
@@ -247,12 +240,8 @@ class Configuration:
         if row:
             existing = ModelOptions.model_validate(row["profile"])
             if (existing.provider, existing.auth_mode) == (options.provider, options.auth_mode):
-                values = self.cipher.decrypt(session.organization_id, payload.name, row["encrypted_api_key"])
+                values = self.cipher.decrypt(session.organization_id, payload.name, row["encrypted_credentials"])
         supplied = dict(payload.credentials)
-        if payload.api_key is not None:
-            if "api_key" in supplied:
-                raise invalid_fields("Supply the API key once", **{"credentials.api_key": "Use one API key field."})
-            supplied["api_key"] = payload.api_key
         mode = next(mode for mode in get_provider(options.provider).auth_modes if mode["id"] == options.auth_mode)
         permitted = {field["name"] for field in mode["fields"]}
         unsupported = (set(supplied) | set(payload.clear_credentials)) - permitted

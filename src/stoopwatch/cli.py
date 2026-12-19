@@ -84,7 +84,7 @@ async def operator(args, settings, base):
         # Resolve every selected dependency without printing its value.
         resolve_secret(settings.database, base)
         SettingsCipher(settings, base)
-        for reference in [*settings.sentry.signing_secrets, settings.sentry.scm_rpc_secret,
+        for reference in [*settings.sentry.signing_secrets, settings.sentry.rpc_secret, settings.sentry.scm_rpc_secret,
                           settings.sentry.git_private_key]:
             resolve_secret(reference, base)
         if settings.error_dsn:

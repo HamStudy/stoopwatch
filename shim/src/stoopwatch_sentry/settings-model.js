@@ -5,6 +5,26 @@ export const same = (left, right) => canonical(left) === canonical(right);
 export const present = value => value !== "" && value !== null && value !== undefined;
 export const matching = (rows, query, fields = ["label", "id"]) => rows.filter(row => fields.some(key => String(row[key] || "").toLowerCase().includes(query.trim().toLowerCase())));
 export const fieldId = path => `error-${path.replaceAll(".", "-")}`;
+export function suggestedProfileName(provider, model, existingNames = []) {
+  if (!model?.trim()) return "";
+  const slug = value => String(value).normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  let base = [slug(provider), slug(model)].filter(Boolean).join("-") || "model";
+  if (!/^[a-z]/.test(base)) base = `model-${base}`;
+  const existing = new Set(existingNames.map(name => name.toLowerCase()));
+  let name = base, suffix = 2;
+  while (existing.has(name.toLowerCase())) name = `${base}-${suffix++}`;
+  return name;
+}
+export function connectionNeedsAttention(profile, provider) {
+  if (!provider) return false;
+  const endpoint = value => String(value || "").trim().replace(/\/+$/, "");
+  if (provider.base_url_required && !present(profile.base_url)) return true;
+  if (profile.base_url && endpoint(profile.base_url) !== endpoint(provider.default_base_url)) return true;
+  if (profile.api_mode !== provider.api_modes[0]?.value) return true;
+  return (provider.option_fields || []).some(field =>
+    field.required && !present(profile.provider_options?.[field.name]) ||
+    present(profile.provider_options?.[field.name]) && profile.provider_options[field.name] !== field.default);
+}
 export class FormError extends Error {
   constructor(message, fields = {}, status = 0) { super(message); this.fields = fields; this.status = status; }
 }
@@ -27,15 +47,16 @@ export function typedField(value, field, path, errors) {
 }
 const budgets = ["context_window", "output_limit", "max_output_tokens", "max_iterations", "timeout_seconds", "output_validation_retries"];
 export class ProfileDraft {
-  constructor(providers, row = null) {
+  constructor(providers, row = null, existingNames = []) {
     this.providers = providers; this.row = row ? clone(row) : null; this.name = row?.name || "";
+    this.existingNames = existingNames; this.generatedName = "";
     const provider = providers.find(item => item.id === row?.profile.provider) || providers.find(item => item.available);
     this.profile = row ? clone(row.profile) : this.defaults(provider);
     for (const key of Object.keys(this.profile)) if (this.profile[key] === null) delete this.profile[key];
     this.profile.auth_mode ||= provider?.auth_modes[0]?.id || "api_key";
     this.profile.provider_options ||= {}; this.profile.settings ||= {}; this.profile.sdk_profile ||= {};
     this.credentials = {}; this.clearCredentials = new Set();
-    this.stored = new Set(row?.credential_fields || (row?.api_key_configured ? ["api_key"] : []));
+    this.stored = new Set(row?.credential_fields || []);
     this.baseline = this.snapshot();
   }
   defaults(provider) {
@@ -49,11 +70,18 @@ export class ProfileDraft {
   get deployment() { return this.row?.source === "deployment"; }
   snapshot() { return {name: this.name, profile: clone(this.profile), credentials: {...this.credentials}, clear: [...this.clearCredentials].sort()}; }
   get dirty() { return !same(this.snapshot(), this.baseline); }
+  suggestName(existingNames = this.existingNames) {
+    this.existingNames = existingNames;
+    if (this.row || this.name && this.name !== this.generatedName) return;
+    this.generatedName = suggestedProfileName(this.profile.provider, this.profile.model, existingNames);
+    this.name = this.generatedName;
+  }
   changeProvider(id) {
     const next = this.providers.find(item => item.id === id);
     if (!next || id === this.profile.provider) return;
     const keep = Object.fromEntries(budgets.filter(key => !["context_window", "output_limit"].includes(key) && present(this.profile[key])).map(key => [key, this.profile[key]]));
     this.profile = {...this.defaults(next), ...keep}; this.credentials = {}; this.clearCredentials = new Set(this.stored);
+    this.suggestName();
   }
   changeAuth(id) {
     if (id === this.profile.auth_mode) return;
@@ -69,12 +97,14 @@ export class ProfileDraft {
     this.profile.catalog_model = model.catalog_model || model.id;
     if (this.provider?.catalog_selection_sets_model !== false) this.profile.model = model.id;
     delete this.profile.context_window; delete this.profile.output_limit;
+    this.suggestName();
   }
   payload({validate = true} = {}) {
     if (this.deployment) return {name: this.name, expected_revision: this.row.revision || 0};
     const errors = {}, profile = clone(this.profile), provider = this.provider;
+    this.suggestName();
     this.name = this.name.trim();
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(this.name)) errors.name = "Start with a letter; use letters, numbers, hyphens and underscores.";
+    if ((present(this.name) || present(profile.model)) && !/^[A-Za-z][A-Za-z0-9_-]*$/.test(this.name)) errors.name = "Start with a letter; use letters, numbers, hyphens and underscores.";
     if (!provider?.available) errors["profile.provider"] = provider?.unavailable_reason || "Choose an available provider.";
     if (!profile.model?.trim()) errors["profile.model"] = `Enter or select a ${provider?.model_label?.toLowerCase() || "model ID"}.`;
     if (provider?.base_url_required && !profile.base_url) errors["profile.base_url"] = "This provider requires an API endpoint.";
@@ -111,27 +141,50 @@ export class ProjectDraft {
     return {expected_revision: this.revision, settings: clone(this.settings)};
   }
 }
+export function projectDraftAfterSelection(configuration, previous) {
+  const next = new ProjectDraft(configuration);
+  for (const [key, value] of Object.entries(previous.settings)) {
+    if (!["enabled", "profile"].includes(key) && !same(value, previous.baseline[key])) next.settings[key] = clone(value);
+  }
+  return next;
+}
 export class SettingsApi {
   constructor(csrf, fetcher = globalThis.fetch) { this.csrf = csrf; this.fetcher = fetcher; }
   async request(url, method = "GET", body, signal) {
+    return (await this.exchange(url, method, body, signal)).data;
+  }
+  async list(url, origin) {
+    const rows = [], visited = new Set();
+    while (url) {
+      const target = new URL(url, origin);
+      if (target.origin !== origin || target.username || target.password || visited.has(target.href)) throw new FormError("The repository list returned an invalid pagination link. Refresh and retry.");
+      visited.add(target.href);
+      const {data, headers} = await this.exchange(target.href);
+      if (!Array.isArray(data)) throw new FormError("The service returned an unreadable repository list. Refresh and retry.");
+      rows.push(...data);
+      url = (headers?.get("Link") || "").split(",").find(part => /rel="next"/.test(part) && /results="true"/.test(part))?.match(/<([^>]+)>/)?.[1];
+    }
+    return rows;
+  }
+  async exchange(url, method = "GET", body, signal) {
     let response;
     try {
       response = await this.fetcher.call(globalThis, url, {method, credentials: "same-origin", signal,
-        headers: {Accept: "application/json", ...(body === undefined ? {} : {"Content-Type": "application/json", "X-CSRFToken": this.csrf})},
+        headers: {Accept: "application/json", ...(["GET", "HEAD"].includes(method) ? {} : {"X-CSRFToken": this.csrf}), ...(body === undefined ? {} : {"Content-Type": "application/json"})},
         ...(body === undefined ? {} : {body: JSON.stringify(body)})});
     } catch (error) {
       if (error.name === "AbortError") throw error;
       throw new FormError("The service could not be reached. Your edits have been kept. Check your connection and retry.");
     }
     let data;
-    try { data = await response.json(); } catch { throw new FormError("The service returned an unreadable response. Your edits have been kept."); }
+    try { data = response.status === 204 ? null : await response.json(); } catch { throw new FormError("The service returned an unreadable response. Your edits have been kept."); }
     if (!response.ok) {
       const message = response.status === 409 ? "These settings changed elsewhere. Your edits have been kept. Copy any changes you need, then reload the saved settings."
         : response.status === 403 ? "Your current Sentry permissions do not allow this operation. Your edits have been kept."
           : data.message || data.detail || "The request failed. Your edits have been kept; retry or check the service logs.";
       throw new FormError(message, data.field_errors || {}, response.status);
     }
-    return data;
+    return {data, headers: response.headers};
   }
 }
 export function probePayload(draft, timeout, iterations, billable) {

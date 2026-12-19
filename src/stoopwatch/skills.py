@@ -141,7 +141,7 @@ async def _definition(directory: Path, name: str, scratch: Path):
 
 
 async def validate_skill_packages(rows: list[dict], work_root: Path) -> list[dict]:
-    """Validate final installed bytes and migrate cached rows without refetching.
+    """Validate final installed bytes with the official skill loader.
 
     The lock name remains the installed directory/hash identity. The official
     loader's canonical name is the tool/citation identity. Rejected packages are
@@ -153,7 +153,7 @@ async def validate_skill_packages(rows: list[dict], work_root: Path) -> list[dic
         if row.get("status") != "ready":
             output.append(row)
             continue
-        lock_name = row.get("lock_name", row["name"])
+        lock_name = row["name"]
         directory = Path(row["path"])
         try:
             definition = await _definition(directory, lock_name, work_root)

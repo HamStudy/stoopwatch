@@ -90,7 +90,6 @@ class ModelOptions(StrictModel):
 
 
 class ModelProfile(ModelOptions):
-    api_key: SecretReference | None = None
     credentials: dict[str, SecretReference] = Field(default_factory=dict)
 
 
@@ -155,6 +154,7 @@ class SentrySettings(StrictModel):
     base_url: str
     signing_secrets: list[SecretReference] = Field(min_length=1)
     scm_rpc_secret: SecretReference
+    rpc_secret: SecretReference
     git_private_key: SecretReference
     timeout_seconds: float = Field(default=30, gt=0)
 
@@ -162,7 +162,7 @@ class SentrySettings(StrictModel):
 
 
 class Settings(StrictModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     database: SecretReference
     sentry: SentrySettings
     profiles: dict[str, ModelProfile] = Field(default_factory=dict)

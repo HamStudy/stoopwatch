@@ -232,7 +232,7 @@ async def test_recursive_clone_keeps_symlinks_and_relative_and_encoded_submodule
     monkeypatch.setenv("GIT_TRACE_CURL", str(trace))
     destination = tmp_path / "checkout"
     async with httpx.AsyncClient(trust_env=False) as client:
-        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client)
+        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client, rpc_secret=RPC_SECRET)
         async with GitBroker(bridge, relay.signer, SCOPE, PRINCIPAL, ROOT_REPO, scratch_root=tmp_path) as broker:
             await broker.git(["clone", "--depth=1", "--recurse-submodules", "--shallow-submodules", ROOT_REPO.git_url, str(destination)])
     assert (destination / "README-link").is_symlink() and (destination / "nested/README-link").is_symlink()
@@ -250,7 +250,7 @@ async def test_recursive_clone_keeps_symlinks_and_relative_and_encoded_submodule
 async def test_push_is_denied_and_fetch_rechecks_live_access(relay, tmp_path):
     destination = tmp_path / "push-checkout"
     async with httpx.AsyncClient(trust_env=False) as client:
-        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client)
+        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client, rpc_secret=RPC_SECRET)
         async with GitBroker(bridge, relay.signer, SCOPE, PRINCIPAL, ROOT_REPO, scratch_root=tmp_path) as broker:
             await broker.git(["clone", ROOT_REPO.git_url, str(destination)])
             before = len(relay.provider_requests)
@@ -266,7 +266,7 @@ async def test_push_is_denied_and_fetch_rechecks_live_access(relay, tmp_path):
 
 async def test_scm_rpc_signature_matches_native_get_and_post_contract(relay):
     async with httpx.AsyncClient(trust_env=False) as client:
-        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client)
+        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client, rpc_secret=RPC_SECRET)
         metadata = await bridge.scm(SCOPE, PRINCIPAL, 11)
         assert metadata["data"]["attributes"]["path"] == "acme/parent"
         result = await bridge.scm(SCOPE, PRINCIPAL, 11, {"method": "GET", "path": "/projects/21",
@@ -294,7 +294,7 @@ def test_invalid_repository_urls_fail_with_safe_classification(url):
 async def test_read_access_is_rechecked_after_pack_spooling(relay, tmp_path, monkeypatch, revocation):
     destination = tmp_path / "revoked-checkout"
     async with httpx.AsyncClient(trust_env=False) as client:
-        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client)
+        bridge = SentryBridge(relay.base_url, SHARED_SECRET, RPC_SECRET, client, rpc_secret=RPC_SECRET)
         async with GitBroker(bridge, relay.signer, SCOPE, PRINCIPAL, ROOT_REPO, scratch_root=tmp_path) as broker:
             original_copy = broker._copy_body
             def revoke_while_spooling(handler, stream):

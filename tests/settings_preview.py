@@ -19,7 +19,7 @@ ASSETS = Path(__file__).resolve().parents[1] / "shim/src/stoopwatch_sentry"
 
 def profile(name, provider, model, source="database"):
     return {"name": name, "source": source, "revision": 1 if source == "database" else 0,
-            "credential_fields": ["api_key"], "api_key_configured": True, "profile": {
+            "credential_fields": ["api_key"], "profile": {
                 "provider": provider, "model": model, "base_url": "https://api.example.invalid/v1",
                 "auth_mode": "api_key", "provider_options": {}, "api_mode": "chat",
                 "catalog_provider": None, "catalog_model": None,
@@ -29,9 +29,13 @@ def profile(name, provider, model, source="database"):
 
 
 class Fixture:
-    def __init__(self, readonly=False):
+    def __init__(self, readonly=False, unconfigured=False):
         self.readonly = readonly
         self.providers = provider_catalog()
+        self.repositories = [{"id": "90", "name": "HamStudy/checkout", "provider": {"name": "GitLab"}},
+                             {"id": "91", "name": "HamStudy/shared-library", "provider": {"name": "GitLab"}},
+                             {"id": "92", "name": "HamStudy/sentry-test", "provider": {"name": "GitLab"}}]
+        self.linked_repositories = [{"repositoryId": "90", "name": "HamStudy/checkout", "provider": "integrations:gitlab", "branchName": "main"}]
         self.profiles = [profile("team-investigator", "anthropic", "claude-sonnet-4-5"),
                          profile("deployment-default", "openai", "gpt-5.2", "deployment")]
         self.project = {"revision": 1, "source": "database", "encryption_available": True,
@@ -41,6 +45,9 @@ class Fixture:
                 "use_linked_repositories": True, "repositories": [], "mcp_servers": []},
             "mcp_servers": [{"name": "documentation", "read_only": True,
                              "stages": ["investigate", "refine"], "tools": ["search", "read"]}]}
+        if unconfigured:
+            self.project.update(revision=0, source="unconfigured")
+            self.project["settings"].update(enabled=False, profile=None)
 
     def project_response(self):
         return {**copy.deepcopy(self.project), "profiles": copy.deepcopy(self.profiles)}
@@ -68,8 +75,6 @@ class Fixture:
         if not options.get("model"):
             fields["profile.model"] = "Choose a model or enter a custom model ID."
         credentials = {name for name, value in body.get("credentials", {}).items() if value}
-        if body.get("api_key"):
-            credentials.add("api_key")
         if saved and all(saved["profile"].get(key) == options.get(key) for key in ("provider", "auth_mode")):
             credentials.update(saved["credential_fields"])
         credentials.difference_update(body.get("clear_credentials", []))
@@ -92,12 +97,14 @@ def handler_for(fixture):
         def log_message(self, *_args):
             pass  # Never print form bodies or credential fields.
 
-        def respond(self, status, value, content_type="application/json"):
-            content = json.dumps(value).encode() if content_type == "application/json" else value
+        def respond(self, status, value, content_type="application/json", headers=None):
+            content = b"" if status == 204 else json.dumps(value).encode() if content_type == "application/json" else value
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(content)
 
@@ -105,10 +112,19 @@ def handler_for(fixture):
             route = urlsplit(self.path)
             if route.path == "/favicon.ico":
                 return self.respond(204, b"", "image/x-icon")
+            if route.path == "/issue-fixture/":
+                content = b'''<!doctype html><html lang="en"><title>Synthetic issue</title>
+                <h1>Issue context stays here</h1><button id="open-settings">Configure Hunch</button>
+                <script>window.savedNotifications=[];
+                document.getElementById('open-settings').onclick=()=>{window.settingsPopup=window.open('/?popup=1','hunch-settings','width=1200,height=900');};
+                window.addEventListener('message',event=>{if(event.origin===location.origin&&event.source===window.settingsPopup&&event.data.type==='stoopwatch:configuration-saved')window.savedNotifications.push(event.data);});
+                </script></html>'''
+                return self.respond(200, content, "text/html; charset=utf-8")
             if route.path == "/":
                 content = (ASSETS / "settings.html").read_text()
                 replacements = {"API": "/api/project/", "PROFILES": "/api/profiles/", "SETUP": "/api/setup/",
                     "CATALOG": "/api/catalog/", "VALIDATE": "/api/validate/", "TEST": "/api/test/",
+                    "REPOSITORIES": "/api/repositories/", "AVAILABLE_REPOSITORIES": "/api/organization-repositories/",
                     "PROJECT": "checkout-service", "ORGANIZATION": "Local UI fixture", "CSRF": "fixture-csrf"}
                 for key, value in replacements.items():
                     content = content.replace(f"@@{key}@@", value)
@@ -126,6 +142,13 @@ def handler_for(fixture):
                 return self.respond(200, fixture.catalog(query.get("provider", ["openai"])[0], query.get("query", [""])[0]))
             if route.path == "/api/project/":
                 return self.respond(200, fixture.project_response())
+            if route.path == "/api/repositories/":
+                return self.respond(200, fixture.linked_repositories)
+            if route.path == "/api/organization-repositories/":
+                if parse_qs(route.query).get("cursor") == ["second"]:
+                    return self.respond(200, fixture.repositories[1:])
+                return self.respond(200, fixture.repositories[:1], headers={
+                    "Link": '</api/organization-repositories/?cursor=second>; rel="next"; results="true"'})
             if route.path == "/api/profiles/":
                 return self.respond(200, {"profiles": fixture.profiles, "encryption_available": True})
             self.respond(404, {"error": "not_found", "message": "Unknown fixture route"})
@@ -133,12 +156,22 @@ def handler_for(fixture):
         def mutation(self):
             if fixture.readonly:
                 return self.respond(403, {"error": "forbidden", "message": "This fixture is read-only"})
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             route = urlsplit(self.path).path
+            if route.startswith("/api/repositories/"):
+                if self.command == "POST":
+                    for item in body["repos"]:
+                        repo = next(value for value in fixture.repositories if value["id"] == item["repositoryId"])
+                        if not any(value["repositoryId"] == repo["id"] for value in fixture.linked_repositories):
+                            fixture.linked_repositories.append({"repositoryId": repo["id"], "name": repo["name"], "provider": "integrations:gitlab", "branchName": "main"})
+                else:
+                    identifier = route.removeprefix("/api/repositories/").rstrip("/")
+                    fixture.linked_repositories = [repo for repo in fixture.linked_repositories if repo["repositoryId"] != identifier]
+                return self.respond(204, b"", "application/json")
             if route == "/api/project/":
                 if body["expected_revision"] != fixture.project["revision"]:
                     return self.respond(409, {"error": "conflict", "message": "Project settings changed"})
-                fixture.project.update(settings=body["settings"], revision=fixture.project["revision"] + 1)
+                fixture.project.update(settings=body["settings"], revision=fixture.project["revision"] + 1, source="database")
                 return self.respond(200, fixture.project_response())
             if route == "/api/profiles/" and self.command == "DELETE":
                 fixture.profiles = [item for item in fixture.profiles if item["name"] != body["name"]]
@@ -158,8 +191,7 @@ def handler_for(fixture):
                 if body["expected_revision"] != (previous["revision"] if previous else 0):
                     return self.respond(409, {"error": "conflict", "message": "Model profile changed"})
                 row = {"name": body["name"], "source": "database", "revision": (previous or {}).get("revision", 0) + 1,
-                       "profile": body["profile"], "credential_fields": result["credential_fields"],
-                       "api_key_configured": "api_key" in result["credential_fields"]}
+                       "profile": body["profile"], "credential_fields": result["credential_fields"]}
                 fixture.profiles = [item for item in fixture.profiles if item["name"] != row["name"]] + [row]
                 return self.respond(200, {"profile": row})
             self.respond(404, {"error": "not_found", "message": "Unknown fixture route"})
@@ -174,8 +206,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18763)
     parser.add_argument("--readonly", action="store_true")
+    parser.add_argument("--unconfigured", action="store_true")
     options = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", options.port), handler_for(Fixture(options.readonly)))
+    server = ThreadingHTTPServer(("127.0.0.1", options.port), handler_for(Fixture(options.readonly, options.unconfigured)))
     print(f"Synthetic UI fixture: http://127.0.0.1:{server.server_port}/ (no real provider calls)", flush=True)
     try:
         server.serve_forever()

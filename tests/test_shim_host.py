@@ -70,6 +70,22 @@ def test_hunch_uses_current_event_read_access_without_coding_opt_in(policy):
             host.authorize(request, group)
 
 
+def test_settlement_can_bypass_ai_optout_but_never_current_access(policy):
+    host, state, context, request, group = policy
+    with override_settings(STOOPWATCH_ENABLED=True):
+        state.opted_out = True
+        host.authorize(request, group, require_ai=False)
+        with pytest.raises(PermissionDenied):
+            host.authorize(request, group)
+        state.scope = False
+        with pytest.raises(PermissionDenied):
+            host.authorize(request, group, require_ai=False)
+        state.scope = True
+        context.organization_id = 99
+        with pytest.raises(PermissionDenied):
+            host.authorize(request, group, require_ai=False)
+
+
 def test_settings_use_distinct_native_write_scopes_and_bound_actor(policy):
     host, state, context, request, group = policy
     seen = []

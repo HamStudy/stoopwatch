@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import math
+import secrets
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -30,15 +31,20 @@ from stoopwatch.domain import (
 
 from .configuration_store import SCHEMA as CONFIGURATION_SCHEMA
 from .configuration_store import ConfigurationStore
+from .native_store import SCHEMA as NATIVE_SCHEMA
+from .native_store import NativeStore
 
-SCHEMA = """
+VERSION_SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS stoopwatch;
 CREATE TABLE IF NOT EXISTS stoopwatch.schema_version (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL
 );
-INSERT INTO stoopwatch.schema_version VALUES (true, 1) ON CONFLICT DO NOTHING;
+INSERT INTO stoopwatch.schema_version VALUES (true, 2) ON CONFLICT DO NOTHING;
+"""
+
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS stoopwatch.runs (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id bigint GENERATED ALWAYS AS IDENTITY (MAXVALUE 9007199254740991) PRIMARY KEY,
     organization_id bigint NOT NULL, project_id bigint NOT NULL, group_id bigint NOT NULL,
     owner_user_id bigint NOT NULL,
     capability text NOT NULL,
@@ -139,6 +145,7 @@ class Store:
         self.pool = AsyncConnectionPool(dsn, open=False, max_size=max(4, worker_concurrency + 2),
                                         kwargs={"row_factory": dict_row})
         self.configuration = ConfigurationStore(self.pool)
+        self.native = NativeStore(self.pool)
 
     async def open(self) -> None:
         await self.pool.open(wait=True)
@@ -146,11 +153,26 @@ class Store:
             async with self.pool.connection() as connection:
                 await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                                          ("stoopwatch:schema",))
-                await connection.execute(SCHEMA)
-                await connection.execute(CONFIGURATION_SCHEMA)
+                # Check before applying the new schema. Older prototypes are
+                # deliberately not migrated into this native protocol store.
+                await connection.execute(VERSION_SCHEMA)
                 row = await (await connection.execute("SELECT version FROM stoopwatch.schema_version")).fetchone()
-                if row["version"] != 1:
+                if row["version"] != 2:
                     raise StoopwatchError("conflict", "Unsupported Stoopwatch store schema version")
+                fresh = await (await connection.execute("SELECT to_regclass('stoopwatch.runs') IS NULL AS fresh")).fetchone()
+                await connection.execute(SCHEMA)
+                if fresh["fresh"]:
+                    # Sentry keeps provider run IDs under a global uniqueness
+                    # constraint, including history from previously configured
+                    # services. Give each fresh database a random origin above
+                    # ordinary counters, while preserving exact JS integers.
+                    # The schema lock makes initialization once-only across
+                    # replicas; subsequent opens never reset the sequence.
+                    await connection.execute(
+                        "SELECT setval(pg_get_serial_sequence('stoopwatch.runs','id'),%s,false)",
+                        ((1 << 51) + secrets.randbelow(1 << 51),))
+                await connection.execute(CONFIGURATION_SCHEMA)
+                await connection.execute(NATIVE_SCHEMA)
         except BaseException:
             await self.pool.close()
             raise
@@ -158,19 +180,27 @@ class Store:
     async def close(self) -> None:
         await self.pool.close()
 
-    async def submit(self, request: StageRequest, principal: Principal) -> Accepted:
+    async def submit(self, request: StageRequest, principal: Principal, *, native: dict | None = None) -> Accepted:
         principal.assert_scope(request.scope)
         definition = self.definitions.get(request.capability)
         if definition is None or request.stage not in definition.stages:
             raise StoopwatchError("invalid_request", "Unknown capability or stage")
         raw = request.model_dump(mode="json")
         actor = principal.model_dump(mode="json")
-        digest = _digest({"request": raw, "principal": actor})
+        digest = _digest({"request": raw, "principal": actor, "native": native})
         identity = json.dumps([*_scope(request.scope), str(request.request_id)])
         async with self.pool.connection() as connection:
             # Serializes even a first request whose run does not exist yet. The
             # unique scoped request key remains the authoritative deduplication rule.
+            if native is not None:
+                await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (json.dumps(["native-mirror", request.scope.organization_id, native["run_uuid"]]),))
+                identity = json.dumps(["native-request", request.scope.organization_id, str(request.request_id)])
             await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (identity,))
+            if native is not None:
+                mapped = await self.native.find_request(connection, request.scope.organization_id, request.request_id)
+                if mapped and mapped["request_digest"] != digest:
+                    raise StoopwatchError("conflict", "The native run reference is already bound to different work or identity")
             existing = await (await connection.execute(
                 "SELECT id,run_id,request_digest,accepted_revision FROM stoopwatch.commands WHERE organization_id=%s AND project_id=%s "
                 "AND group_id=%s AND request_id=%s", (*_scope(request.scope), request.request_id))).fetchone()
@@ -178,6 +208,12 @@ class Store:
                 if existing["request_digest"] != digest:
                     raise StoopwatchError("conflict", "The request ID is already bound to different work or identity")
                 return Accepted(existing["run_id"], existing["id"], existing["accepted_revision"])
+            if native is not None:
+                mirror = await self.native.find_mirror(connection, request.scope.organization_id, native["run_uuid"])
+                if mirror is not None and mirror["run_id"] != request.run_id:
+                    raise StoopwatchError("conflict", "The native mirror is already bound to a different Hunch run")
+                if request.run_id is not None and mirror is None:
+                    raise StoopwatchError("not_found", "The native mirror does not belong to this Hunch run")
             if request.run_id is None:
                 if request.stage != definition.initial_stage or request.expected_revision not in (None, 0):
                     raise StoopwatchError("conflict", "A new run must start with its capability's initial stage")
@@ -192,6 +228,8 @@ class Store:
                     raise StoopwatchError("conflict", "A run cannot change capabilities")
                 if request.expected_revision is None or request.expected_revision != run["revision"]:
                     raise StoopwatchError("conflict", "Continuation requires the current run revision")
+                if native is not None and await self.native.pending(connection, run["id"]):
+                    raise StoopwatchError("conflict", "Sentry is still receiving the previous result; retry shortly")
                 if run["status"] not in ("completed", "failed"):
                     raise StoopwatchError("conflict", "The run has active or cancelled work")
                 failed_retry = run["status"] == "failed" and request.stage == run["current_stage"]
@@ -210,6 +248,9 @@ class Store:
             await connection.execute(
                 "UPDATE stoopwatch.runs SET revision=%s,status='queued',current_stage=%s,"
                 "updated_at=clock_timestamp() WHERE id=%s", (revision, request.stage, run["id"]))
+            if native is not None:
+                await self.native.insert(connection, identifier, request.scope.organization_id,
+                                         request.request_id, native)
             return Accepted(run["id"], identifier, revision)
 
     async def claim(self, owner: str, lease_seconds: float) -> Job | None:
@@ -397,7 +438,9 @@ class Store:
             return {"id": run["id"], "scope": scope.model_dump(), "revision": run["revision"], "status": run["status"],
                     "capability": run["capability"], "current_stage": run["current_stage"],
                     "completed_stage": run["completed_stage"], "owner_user_id": run["owner_user_id"],
-                    "artifacts": run["artifacts"], "commands": [
+                    "artifacts": run["artifacts"], "updated_at": run["updated_at"].isoformat(),
+                    "native_delivery_pending": await self.native.pending(connection, run_id),
+                    "native_delivery_error": await self.native.delivery_error(connection, run_id), "commands": [
                         {"id": str(row["id"]), "stage": row["stage"], "status": row["status"], "revision": row["revision"],
                          "accepted_revision": row["accepted_revision"], "updated_at": row["updated_at"].isoformat(),
                          "error": None if row["error_kind"] is None else {"kind": row["error_kind"],
@@ -484,7 +527,7 @@ class Store:
     async def _run(connection, scope: Scope, run_id: int, *, lock: bool = False) -> dict:
         row = await (await connection.execute(
             "SELECT id,organization_id,project_id,group_id,owner_user_id,capability,revision,status,current_stage,"
-            "completed_stage,artifacts,checkpoint FROM stoopwatch.runs WHERE id=%s AND organization_id=%s AND project_id=%s AND group_id=%s"
+            "completed_stage,artifacts,checkpoint,updated_at FROM stoopwatch.runs WHERE id=%s AND organization_id=%s AND project_id=%s AND group_id=%s"
             + (" FOR UPDATE" if lock else ""), (run_id, *_scope(scope)))).fetchone()
         if row is None:
             raise StoopwatchError("not_found", "Run was not found in the requested scope")

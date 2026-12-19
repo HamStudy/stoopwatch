@@ -160,9 +160,9 @@ def settings(tmp_path, model_endpoint, monkeypatch):
     monkeypatch.setenv(secret["name"], "fixture-provider-key")
     return Settings.model_validate({"database": secret, "work_root": str(tmp_path / "scratch"),
         "sentry": {"base_url": "https://sentry.fixture.invalid", "signing_secrets": [secret],
-                   "scm_rpc_secret": secret, "git_private_key": secret},
+                   "rpc_secret": secret, "scm_rpc_secret": secret, "git_private_key": secret},
         "profiles": {"fixture": {"provider": "openai", "model": "fixture-tool-model", "base_url": url,
-            "api_key": secret, "context_window": 128000, "output_limit": 16384}},
+            "credentials": {"api_key": secret}, "context_window": 128000, "output_limit": 16384}},
         "projects": [{"organization_id": 41, "project_id": 59, "profile": "fixture",
             "repositories": [{"repository_id": 1, "verification_commands": ["python -m pytest"]}]}]})
 

@@ -9,15 +9,14 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from asgi_lifespan import LifespanManager
-from cryptography.fernet import Fernet
 from database_fixtures import database as database
 from test_configuration import MODEL, create_profile, dispatch
 from test_configuration import backend as backend
-from test_contracts import PRINCIPAL, SCOPE, SECRET, configuration
+from test_contracts import PRINCIPAL, SCOPE, SECRET
 
 from stoopwatch.auth import sign_headers
 from stoopwatch.config import ModelOptions
-from stoopwatch.configuration import Configuration, SettingsCipher
+from stoopwatch.configuration import Configuration
 from stoopwatch.domain import StoopwatchError
 from stoopwatch.models import ModelCatalog
 from stoopwatch.server import create_app
@@ -35,21 +34,6 @@ async def client_for(backend):
             body = json.dumps({"organization_id": SCOPE.organization_id, **values}).encode()
             return await client.post("/api/settings/" + action, content=body, headers=sign_headers(body, PRINCIPAL, SECRET))
         yield post
-
-
-def test_legacy_encrypted_keys_remain_readable_and_new_envelopes_bind_identity(monkeypatch):
-    key = Fernet.generate_key()
-    monkeypatch.setenv("STOOPWATCH_SETTINGS_ENCRYPTION_KEY", key.decode())
-    cipher = SettingsCipher(configuration())
-    old = Fernet(key).encrypt(json.dumps({"organization_id": 41, "name": "old", "api_key": "legacy-secret"}).encode())
-    assert cipher.decrypt(41, "old", old) == {"api_key": "legacy-secret"}
-    credentials = {"aws_access_key_id": "access-secret", "aws_secret_access_key": "secret-key"}
-    encrypted = cipher.encrypt(41, "new", credentials)
-    assert cipher.decrypt(41, "new", encrypted) == credentials
-    for org, name in ((42, "new"), (41, "old")):
-        with pytest.raises(StoopwatchError, match="could not be decrypted"):
-            cipher.decrypt(org, name, encrypted)
-    assert "secret-key" not in encrypted
 
 
 async def test_catalog_provider_defaults_search_tool_facts_and_unlimited_results(tmp_path):
@@ -108,7 +92,7 @@ async def test_structured_credentials_retain_replace_clear_and_are_write_only(ba
     initial = {"aws_access_key_id": "fixture-access", "aws_secret_access_key": "fixture-secret", "aws_session_token": "fixture-session"}
     saved = await dispatch(backend, "profile_save", name="aws", profile=AWS_MODEL, credentials=initial)
     assert saved["profile"]["credential_fields"] == sorted(initial)
-    assert not saved["profile"]["api_key_configured"]
+    assert "api_key_configured" not in saved["profile"]
     assert all(value not in json.dumps(saved) for value in initial.values())
     changed = await dispatch(backend, "profile_save", name="aws", expected_revision=saved["profile"]["revision"],
         profile=AWS_MODEL, credentials={"aws_access_key_id": "replacement-access", "aws_secret_access_key": ""},
@@ -179,7 +163,7 @@ async def test_probe_retains_only_matching_org_profile_revision_and_requires_adm
 async def test_deployment_probe_allows_only_unchanged_profile(backend, monkeypatch):
     name = next(iter(backend.settings.profiles))
     deployment = backend.settings.profiles[name]
-    monkeypatch.setenv(deployment.api_key.name, "deployment-secret")
+    monkeypatch.setenv(deployment.credentials["api_key"].name, "deployment-secret")
     backend.configuration.catalog = SimpleNamespace(resolve=AsyncMock(return_value={"context_window": 32000, "output_limit": 8000}))
     backend.configuration.probe = AsyncMock(return_value={"usage": USAGE})
     result = await dispatch(backend, "profile_test", name=name, confirm_billable=True)
@@ -187,7 +171,7 @@ async def test_deployment_probe_allows_only_unchanged_profile(backend, monkeypat
     assert backend.configuration.probe.call_args.args[1] == {"api_key": "deployment-secret"}
     backend.configuration.probe.reset_mock()
     for changes in ({"profile": MODEL}, {"credentials": {"api_key": "new-key"}}, {"clear_credentials": ["api_key"]},
-                    {"api_key": "new-key"}, {"expected_revision": 1}):
+                    {"expected_revision": 1}):
         with pytest.raises(StoopwatchError, match="unchanged deployment"):
             await dispatch(backend, "profile_test", name=name, confirm_billable=True, **changes)
     backend.configuration.probe.assert_not_awaited()
@@ -290,23 +274,26 @@ async def test_total_diagnostic_deadline_cancels_metadata_before_any_model_call(
     backend.configuration.probe.assert_not_awaited()
 
 
-async def test_existing_profile_table_migrates_without_reencrypting_legacy_key(backend):
-    from psycopg.types.json import Jsonb
+@pytest.mark.parametrize('provider', ['openai', 'anthropic', 'google', 'zai-coding-plan', 'deepseek', 'groq', 'mistral', 'openrouter'])
+async def test_hosted_model_setup_only_needs_provider_model_and_credentials(backend, tmp_path, provider):
+    from stoopwatch.providers import get_provider
 
-    from stoopwatch.configuration_store import SCHEMA
-
-    encrypted = backend.configuration.cipher.require().encrypt(json.dumps({
-        "organization_id": 41, "name": "legacy", "api_key": "old-persisted-key"}).encode()).decode()
-    async with backend.store.pool.connection() as connection:
-        await connection.execute("ALTER TABLE stoopwatch.model_profiles DROP COLUMN credential_fields")
-        await connection.execute("""INSERT INTO stoopwatch.model_profiles
-            (organization_id,name,revision,profile,encrypted_api_key,updated_by)
-            VALUES (%s,%s,nextval('stoopwatch.model_profile_revision'),%s,%s,%s)""",
-            (41, "legacy", Jsonb(MODEL), encrypted, PRINCIPAL.actor.user_id))
-        await connection.execute(SCHEMA)
-    listed = await dispatch(backend, "profiles_read")
-    legacy = next(row for row in listed["profiles"] if row["name"] == "legacy")
-    assert legacy["credential_fields"] == ["api_key"] and legacy["api_key_configured"]
-    assert (await backend.configuration.model(41, "legacy"))[1] == {"api_key": "old-persisted-key"}
-    async with backend.store.configuration.session(41) as session:
-        assert (await session.profile("legacy"))["encrypted_api_key"] == encrypted
+    definition = get_provider(provider)
+    catalog_provider = definition.catalog_ids[0]
+    path = tmp_path / 'catalog.json'
+    path.write_text(json.dumps({catalog_provider: {'api': definition.default_base_url, 'models': {
+        'fixture/model': {'tool_call': True, 'limit': {'context': 32000, 'output': 8000}},
+    }}}))
+    backend.configuration.catalog = ModelCatalog('unused', path)
+    backend.configuration.probe = AsyncMock()
+    # The UI supplies the generated profile name. No endpoint, capacities,
+    # catalog mapping, API/auth mode or generation overrides are required.
+    profile = {'provider': provider, 'model': 'fixture/model'}
+    saved = await dispatch(backend, 'profile_save', name=f'{provider}-fixture-model',
+                           profile=profile, credentials={'api_key': 'fixture-key'})
+    assert saved['capabilities']['context_window'] == 32000
+    assert saved['capabilities']['output_limit'] == 8000
+    effective, credentials = await backend.configuration.model(41, f'{provider}-fixture-model')
+    assert effective.provider == provider and effective.model == 'fixture/model'
+    assert credentials == {'api_key': 'fixture-key'}
+    backend.configuration.probe.assert_not_awaited()

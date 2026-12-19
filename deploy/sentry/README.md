@@ -1,106 +1,166 @@
-# Sentry image with the Stoopwatch shim
+# Install Stoopwatch in Sentry's native issue workflow
 
-This sample adds **only `stoopwatch-sentry-shim`** to Sentry. The Stoopwatch backend,
-its model/agent dependencies and PostgreSQL connection remain in a separate
-deployment, as shown in [the backend manifest](../kubernetes.yaml). Neither service
-needs a Docker daemon, a container socket, or permission to launch other containers.
+Use **0.3.0a1** backend and shim with the pinned Sentry **26.11.0** integration.
+The native Seer entry point opens **Hunch**: investigate, view findings/proposed
+fix, refine, cancel, download `hunch.md`, and open configuration. Hunch produces a
+handoff for an external coding agent; it does not edit code or publish PRs.
 
-## Build inputs
+There are three required pieces:
 
-Build the shim wheel from the repository root:
+1. The separate Stoopwatch backend deployment and its persistent PostgreSQL DB.
+2. The small `stoopwatch-sentry-shim` wheel in Sentry's Python environment.
+3. The pinned native Sentry source patch **and rebuilt frontend assets** in the
+   Sentry image. A shim-only image does not provide the native issue integration.
+
+The [backend manifest](../kubernetes.yaml) runs ordinary replicas with local
+scratch. No Docker daemon/socket, VM, execution service or task pods are needed.
+The recipes below are inputs to your OCI image build pipeline; neither deployed
+service invokes a container runtime. No live cluster changes are part of building.
+
+## Build the native overlay
+
+Use a clean checkout of the exact upstream source commit from the
+[compatibility manifest](../../compatibility/sentry-26.11.0/manifest.json):
 
 ```sh
+git clone https://github.com/getsentry/sentry.git /build/sentry-hunch
+git -C /build/sentry-hunch checkout c54c3cec809a38cc3a72d6a51e303f35b35b8b5e
+python3 deploy/sentry/frontend/apply.py apply --source /build/sentry-hunch
+```
+
+Run these commands from the Stoopwatch repository root unless noted otherwise.
+The apply tool verifies original and resulting hashes for every integration file
+plus the listed build inputs. It refuses mismatches in those files instead of
+fuzz-applying the patch. It does not audit every other upstream source file: use
+the clean exact checkout above, and do not mix in unrelated source edits. The
+[patch](frontend/sentry-26.11.0-hunch.patch) and
+[manifest](frontend/manifest.json) are reviewable release inputs.
+
+Install the source's **Node 26.13.1** (`.node-version`) and **pnpm 12.10.1**
+(`packageManager`). In `/build/sentry-hunch`, run `pnpm install --frozen-lockfile`.
+Then build and export from the Stoopwatch root:
+
+```sh
+python3 deploy/sentry/frontend/apply.py build --source /build/sentry-hunch
+python3 deploy/sentry/frontend/apply.py export \
+  --source /build/sentry-hunch --output dist/sentry-overlay
 uv build --project shim --wheel --out-dir dist/sentry-shim
 ```
 
-Keep exactly one `stoopwatch_sentry_shim-*.whl` in that directory; remove an old
-release wheel before building a different release. Submit the repository root
-as the image build context and use `deploy/sentry/Dockerfile` in your existing
-image build pipeline. For a builder that accepts Docker CLI syntax, the equivalent
-build invocation is:
+The build tool cleans the frontend output, validates toolchain versions, runs
+upstream `pnpm run build-production`, and records the patch identity and output
+hashes. Export requires that completed build receipt, verifies its contents and
+writes only patched Python runtime files plus compiled frontend assets. It refuses
+an existing output directory; move a previous release aside before exporting.
+Do not hand-copy an old `app.js` or reuse an overlay from another patch version.
+The development-only `--allow-node-version-mismatch` build option records the
+actual Node version; release builders should use the upstream pin.
 
-```sh
-docker build -f deploy/sentry/Dockerfile \
-  -t registry.example.com/sentry:26.11.0-stoopwatch .
-```
+Keep exactly one current shim wheel in `dist/sentry-shim`. The [Dockerfile](Dockerfile)
+expects that wheel and `dist/sentry-overlay` in the repository-root build context.
+It checks the custom base's relevant Python files against the source pin, verifies
+the overlay, installs the shim with `--no-deps --no-index`, and copies the verified
+source/assets. It preserves the base's user, startup commands, environment and
+existing additions. Configuration and secrets are excluded from the build context.
 
-That command is an example for your image builder, not something the backend
-executes or a requirement to run a local Docker daemon. No image is built,
-published or deployed by this repository's tests.
+The default base is the pinned upstream image. To retain compatible S3 or other
+additions, set the image builder's `SENTRY_IMAGE` argument to your existing
+26.11.0 custom image, preferably by digest, for example
+`dockerreg.zzt.net/sentry/sentry:26.11.0-s3.1`. A base with a conflicting old Seer
+patch must first be rebuilt from clean upstream plus its useful custom additions;
+this integration does not migrate another patch stack. The pinned runtime source
+path is `/usr/src/sentry`, and Python packages live in
+`/.venv/lib/python3.13/site-packages`. Only the latter is configurable via
+`SENTRY_SITE_PACKAGES`; other layouts require an intentional recipe adaptation.
 
-The default `SENTRY_IMAGE` pins the same Sentry **26.11.0** tag and digest as the
-[compatibility manifest](../../compatibility/sentry-26.11.0/manifest.json). To retain
-your existing S3 plugin or other image additions, provide the existing custom
-Sentry image as the base, preferably by digest:
+Use your existing Kubernetes/OCI image builder with this Dockerfile. No local
+Docker daemon is required. A successful local frontend build or wheel build does
+not establish that your resulting image has been built and deployed successfully.
 
-```sh
-docker build -f deploy/sentry/Dockerfile \
-  --build-arg SENTRY_IMAGE=dockerreg.zzt.net/sentry/sentry:26.11.0-s3.1 \
-  -t registry.example.com/sentry:26.11.0-s3.1-stoopwatch .
-```
+## What the source patch changes
 
-The recipe installs the wheel into temporary storage under the base image's
-existing user, then copies only that installed package into a fresh copy of the
-same base. It uses `--no-deps --no-index`, leaving Sentry's dependencies intact.
-It never sets `USER`, `ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR` or a new volume, so
-those remain inherited from your chosen image. The build context allowlist
-excludes local configuration and credentials. The final build step checks the
-shim import, distribution metadata and page asset; it does not start Sentry.
+- Adds a `stoopwatchEnabled` bootstrap option and a narrow Seer-access opt-in for
+  `STOOPWATCH_ENABLED`, while preserving organization AI opt-out and self-hosted
+  identity. It does not set `IS_DEV` or pretend Sentry is hosted.
+- Makes Hunch reachable from the native issue tab/sidebar and adapts presentation
+  to the investigation/handoff capability. Native root-cause/solution cards and
+  Autofix dispatch/polling remain in use; coding/publication controls are absent.
+- Carries a typed Hunch command UUID and expected revision through the native
+  continuation request. Sentry retains the same native run UUID across stages;
+  separate command identity makes retries and repeated refinements unambiguous.
+- Adds Hunch status/artifact handling and a same-origin settings popup that
+  refreshes readiness after saves. Existing Sentry workflows remain unchanged
+  when Stoopwatch is disabled.
 
-The pinned [upstream Dockerfile](https://github.com/getsentry/sentry/blob/c54c3cec809a38cc3a72d6a51e303f35b35b8b5e/self-hosted/Dockerfile)
-creates `/.venv`, retains pip, and selects Python 3.13 before switching to the
-`sentry` user. Accordingly, the recipe copies into
-`/.venv/lib/python3.13/site-packages`. A compatible custom base that relocates
-that environment can override the `SENTRY_SITE_PACKAGES` build argument. The
-import check will fail if the destination is not on its Python path. This recipe
-targets the regular image with its shell and pip; distroless images need a
-separate compatible installation stage.
+The shim supplies truthful setup extensions, configuration, repository management,
+scoped cancellation/download and evidence/dependency relays. It does not replace
+native Autofix start/state routes or add Sentry database tables. See the
+[shim reference](../../shim/src/stoopwatch_sentry/README.md) for exact boundaries.
 
-## Runtime configuration
+## Configure Sentry web and workers
 
-Keep the deployment's existing `sentry.conf.py`, database settings, storage
-configuration and integration credentials. Mount
-[`stoopwatch.conf.py`](stoopwatch.conf.py) as an additional read-only configuration
-file, for example at `/etc/sentry/stoopwatch.conf.py`, and append this loader to
-the **existing** `sentry.conf.py`:
+Keep the deployment's existing `sentry.conf.py`, database, storage and integration
+configuration. Mount [stoopwatch.conf.py](stoopwatch.conf.py) read-only, for example
+at `/etc/sentry/stoopwatch.conf.py`, and append this loader to the existing config:
 
 ```python
 from pathlib import Path
 
-_stoopwatch_config = Path("/etc/sentry/stoopwatch.conf.py")
-exec(compile(_stoopwatch_config.read_text(), str(_stoopwatch_config), "exec"), globals())
+_stoopwatch_config = Path('/etc/sentry/stoopwatch.conf.py')
+exec(compile(_stoopwatch_config.read_text(), str(_stoopwatch_config), 'exec'), globals())
 ```
 
-Load the snippet once, after the existing Sentry settings. It appends the shim
-application and uses its URL configuration, which includes Sentry's normal URL
-configuration. If you already use a custom `ROOT_URLCONF`, compose those routes
-explicitly instead of replacing that customization. The snippet retains existing
-SCM rotation/public keys while adding the backend's keys. Reuse the current
-`SEER_API_SHARED_SECRET` if your Sentry deployment already configures it.
+Load it once at the end. It appends the shim application and selects its URLconf,
+which includes Sentry's normal routes. Compose an existing custom URLconf
+explicitly if your deployment has one. Mount only the supplemental file; do not
+replace the whole `/etc/sentry` directory with a ConfigMap containing just it.
 
-Supply these environment variables to every Sentry process loading that config:
-
-| Variable | Value |
+| Environment variable on Sentry | Value |
 | --- | --- |
-| `STOOPWATCH_URL` | Backend origin reachable from Sentry, for example `http://stoopwatch:3000` |
-| `STOOPWATCH_ENABLED` | `true` to enable; `false` to disable issue operations (default `true`) |
-| `STOOPWATCH_TIMEOUT` | Backend request timeout in seconds (default `30`) |
-| `SEER_API_SHARED_SECRET` | Same secret as the backend's `sentry.signing_secrets` entry |
-| `SCM_RPC_SHARED_SECRET` | Same secret as the backend's `sentry.scm_rpc_secret` |
-| `STOOPWATCH_GIT_PUBLIC_KEY_FILE` | Mounted Ed25519 public-key PEM path, for example `/run/secrets/stoopwatch-git-public.pem` |
+| `STOOPWATCH_URL` | Backend origin reachable from Sentry, e.g. `http://stoopwatch:3000`; also assigned to native `SEER_AUTOFIX_URL` |
+| `STOOPWATCH_ENABLED` | `true` enables Hunch; `false` disables the integration; default `true` in this opt-in snippet |
+| `STOOPWATCH_TIMEOUT` | Shim request timeout in seconds; default `30` |
+| `SEER_API_SHARED_SECRET` | Same request/viewer secret as backend `sentry.signing_secrets` |
+| `SEER_RPC_SHARED_SECRET` | Same callback secret as backend `sentry.rpc_secret` |
+| `SCM_RPC_SHARED_SECRET` | Same SCM secret as backend `sentry.scm_rpc_secret` |
+| `STOOPWATCH_GIT_PUBLIC_KEY_FILE` | Mounted Ed25519 public-key PEM path |
 
-Use the existing Kubernetes Secret references for secret environment variables
-and a read-only mount for the public-key file. Only the backend receives the
-matching private key. Mount the supplemental configuration through the existing
-ConfigMap/configuration mechanism; do not replace the whole `/etc/sentry`
-directory with a ConfigMap containing only this file. All Sentry pods loading the
-updated settings need the shim image and those configuration inputs, including
-worker or migration pods if they share `sentry.conf.py`. Keep their existing
-commands and arguments; only the web process serves the Stoopwatch page.
+The snippet retains existing callback/SCM key lists and adds the supplied keys.
+Only Stoopwatch receives the matching Git private key. It enables viewer context
+and native SCM Git, and selects the step-by-step protocol rather than hosted
+single-run coding or SaaS credit checks. Native quota responses remain truthful.
+Do not enable unrelated Seer Explorer, summaries or coding products against Hunch.
 
-Restarting the affected Sentry processes is required to load changed settings.
-Then open `/stoopwatch/<organization-id-or-slug>/<issue-id>/` on the Sentry host
-while signed in. See the [shim README](../../shim/src/stoopwatch_sentry/README.md)
-for permissions, repository linking, routes and the outstanding installed-Sentry
-acceptance checks. This image recipe has only been checked statically; an image
-build and deployment acceptance test are still required in your chosen pipeline.
+All Sentry processes loading this configuration need the shim/image and required
+environment, including web, workers and migration pods sharing `sentry.conf.py`.
+Keep their commands/arguments. Restart affected processes and serve the new static
+assets through the deployment's normal static/CDN mechanism; invalidate stale
+cached bootstrap/entrypoint assets where applicable.
+
+## Configure the separate backend
+
+Use [config.example.json](../../config.example.json) through
+`STOOPWATCH_CONFIG_JSON` or `STOOPWATCH_CONFIG`. Provision a dedicated PostgreSQL
+database/user and persistent backups; it may use the same PostgreSQL server as
+Sentry, but must not reuse Sentry's database/schema. Set `work_root` to a writable
+volume with sufficient space for source trees, archives and concurrent work.
+Scratch can be ephemeral and per-pod. Multiple replicas share the database,
+signing keys, encryption key and deployment configuration.
+
+For UI-managed models, start with empty `profiles` and `projects`, and supply
+`STOOPWATCH_SETTINGS_ENCRYPTION_KEY` to every backend pod. Ordinary provider keys
+can then be entered in Hunch settings and stored encrypted in PostgreSQL; they
+need not be separate Kubernetes secrets. Database/signing/encryption/SCM keys
+remain infrastructure secrets. Monitoring uses `STOOPWATCH_ERROR_DSN`,
+`STOOPWATCH_ENVIRONMENT` and `STOOPWATCH_RELEASE` environment variables.
+
+This release requires fresh database/configuration **schema 2**. It rejects old
+state without deleting it. There are no migration adapters, old issue pages,
+generic `/api/runs/` routes or legacy credential envelopes. Use matching artifacts
+on all replicas and recreate settings in the new database.
+
+Finally, run the [installed-Sentry acceptance sequence](../../ACCEPTANCE.md):
+start from a normal issue, configure a model from the native panel, investigate a
+disposable GitLab issue, refine twice, download, cancel, and verify native mirror
+callbacks, access revocation and multi-replica behavior. The acceptance document
+states exactly which checks have actually been completed.

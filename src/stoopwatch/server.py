@@ -4,13 +4,11 @@ import asyncio
 import re
 import time
 from contextlib import asynccontextmanager
-from dataclasses import asdict
-from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, StrictInt, ValidationError
+from pydantic import ValidationError
 
 from .activity import Activity
 from .auth import verify_headers
@@ -19,22 +17,14 @@ from .capabilities.hunch import DEFINITION
 from .capabilities.hunch.workflow import Workflow
 from .config import ModelOptions, Settings, resolve_secret
 from .configuration import REQUESTS, Configuration
-from .domain import Scope, StageRequest, StoopwatchError, StrictModel
+from .domain import StoopwatchError
+from .native_delivery import NativeDelivery
+from .native_seer import ROUTES, NativeSeer
 from .providers import provider_catalog
 from .scm import GitSigner
 from .sentry import SentryBridge
 from .store import Store
 from .worker import Worker
-
-
-class StateRequest(StrictModel):
-    scope: Scope
-    run_id: StrictInt = Field(gt=0)
-
-
-class CancelRequest(StateRequest):
-    request_id: UUID
-    expected_revision: StrictInt = Field(ge=0)
 
 
 class Services:
@@ -51,11 +41,13 @@ class Services:
                            worker_concurrency=settings.worker_concurrency)
         self.configuration = Configuration(settings, self.store, secret_base=secret_base)
         self.bridge = SentryBridge(settings.sentry.base_url, self.secrets[0],
-                                   secret(settings.sentry.scm_rpc_secret), self.client, self.activity)
+            secret(settings.sentry.scm_rpc_secret), self.client, self.activity, rpc_secret=secret(settings.sentry.rpc_secret))
         self.signer = GitSigner(secret(settings.sentry.git_private_key))
         self.workflow = Capabilities({DEFINITION.name: Workflow(settings, self.store, self.bridge, self.signer,
             self.activity, secret_base=secret_base, configuration=self.configuration)})
         self.worker = Worker(settings, self.store, self.workflow, self.activity)
+        self.native = NativeSeer(self)
+        self.delivery = NativeDelivery(settings, self.store, self.bridge, self.activity)
 
     async def read_run(self, scope, principal, run_id):
         await self.configuration.project(scope)
@@ -72,10 +64,12 @@ class Services:
             self.activity.failure("service_startup_failed", error)
             raise StoopwatchError("startup_failed", "Service startup failed; inspect the structured service logs") from None
         self.worker.start()
+        self.delivery.start()
         self.activity.emit("service_ready")
 
     async def close(self):
         await self.worker.close()
+        await self.delivery.close()
         await self.store.close()
         await self.client.aclose()
         self.activity.close()
@@ -139,14 +133,15 @@ def create_app(settings: Settings, secret_base=None, *, services=None) -> FastAP
         if isinstance(error, StoopwatchError):
             status = {"unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409,
                       "invalid_request": 400, "repository_changed": 409, "sentry_unavailable": 502,
-                      "settings_encryption_unavailable": 503, "cancelled": 499}.get(error.kind, 500)
+                      "settings_encryption_unavailable": 503, "unsupported": 422, "cancelled": 499}.get(error.kind, 500)
             if fields:
                 status = 400
             elif probe and error.kind in expected_probe_errors:
                 status = 422
             if status >= 500 and error.kind != "settings_encryption_unavailable" and not reported:
                 service.activity.failure("request_failed", error)
-            result = {"error": "invalid_request" if fields else error.kind, "message": error.safe_message}
+            result = {"error": "invalid_request" if fields else error.kind, "message": error.safe_message,
+                      "detail": error.safe_message}
             if fields:
                 result["field_errors"] = fields
             if details := error_details(error):
@@ -241,36 +236,17 @@ def create_app(settings: Settings, secret_base=None, *, services=None) -> FastAP
         except Exception:
             return JSONResponse({"status": "unavailable"}, status_code=503)
 
-    @app.post("/api/runs/{action}")
-    async def runs(action: str, request: Request):
+    @app.post("/v1/automation/{path:path}")
+    async def native(path: str, request: Request):
         service = request.app.state.services
         try:
-            if action not in {"start", "continue", "state", "cancel", "brief"}:
-                raise StoopwatchError("not_found", "Unknown operation")
             body = await request.body()
             principal = verify_headers(body, request.headers, service.secrets)
-            contract = StateRequest if action in {"state", "brief"} else CancelRequest if action == "cancel" else StageRequest
+            if path not in ROUTES:
+                raise StoopwatchError("unsupported", "This Seer operation is not provided by Hunch")
+            contract, method = ROUTES[path]
             payload = contract.model_validate_json(body)
-            principal.assert_scope(payload.scope)
-            # Disabling Hunch must not strand an already-running model/MCP
-            # request. Cancellation still requires current Sentry access below.
-            if action != "cancel":
-                await service.configuration.project(payload.scope)
-            if action in {"state", "brief"}:
-                run = await service.read_run(payload.scope, principal, payload.run_id)
-                return service.workflow.export(run) if action == "brief" else {"run": run}
-            await service.bridge.authorize(payload.scope, principal)
-            if action in {"start", "continue"}:
-                if (action == "start") != (payload.run_id is None):
-                    raise StoopwatchError("invalid_request", "Start creates a run; continue requires an existing run")
-                accepted = await service.store.submit(payload, principal)
-                service.activity.emit("command_queued", **payload.scope.model_dump(), run_id=accepted.run_id,
-                                      command_id=str(accepted.command_id), capability=payload.capability, stage=payload.stage)
-                return {**asdict(accepted), "command_id": str(accepted.command_id)}
-            receipt = await service.store.cancel(payload.scope, payload.run_id, principal, payload.expected_revision,
-                                                 request_id=payload.request_id)
-            service.activity.emit("cancel_requested", **payload.scope.model_dump(), run_id=payload.run_id)
-            return receipt
+            return await getattr(service.native, method)(payload, principal)
         except Exception as error:
             return failure(service, error)
 

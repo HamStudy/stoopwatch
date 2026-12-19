@@ -3,16 +3,16 @@
 import html
 import logging
 from importlib.resources import files
+from uuid import UUID
 
 from django.conf import settings
 from django.http import HttpResponse, StreamingHttpResponse
 from django.middleware.csrf import get_token
 from django.urls import re_path
 from rest_framework.exceptions import APIException, NotFound, ParseError, PermissionDenied
-from rest_framework.renderers import JSONRenderer, TemplateHTMLRenderer
 from rest_framework.response import Response
 
-from .security import browser_value, integer, object_body, request_payload, verify_body_signature
+from .security import browser_value, integer, object_body, scope_for, verify_body_signature
 
 logger = logging.getLogger("stoopwatch.shim")
 API_PREFIX = r"api/0/organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/stoopwatch/"
@@ -51,52 +51,74 @@ def build_urlpatterns(host):
     class Base(SafeErrors, host.group_endpoint):
         permission_classes = (Permission,)
 
-    class Page(Base):
-        renderer_classes = (TemplateHTMLRenderer, JSONRenderer)
-
-        def get(self, request, group):
-            host.authorize(request, group)
-            api = f"/api/0/organizations/{group.project.organization_id}/issues/{group.id}/stoopwatch/"
-            values = {"@@API@@": api,
-                      "@@REPOS@@": f"/api/0/projects/{group.project.organization_id}/{group.project_id}/stoopwatch/repositories/",
-                      "@@AVAILABLE@@": f"/api/0/organizations/{group.project.organization_id}/repos/",
-                      "@@SETTINGS@@": f"/stoopwatch/{group.project.organization_id}/projects/{group.project_id}/settings/",
-                      "@@USER@@": str(request.user.id),
-                      "@@ISSUE@@": str(group.id), "@@TITLE@@": str(getattr(group, "title", "Issue"))}
-            return render_page(request, "page.html", values)
-
-    class Action(Base):
-        action = ""
-
+    class Brief(Base):
         def post(self, request, group):
-            payload = request_payload(self.action, request.data, group)
+            body = object_body(request.data)
+            if set(body) != {"run_id"}:
+                raise ParseError("Only run_id is accepted")
             host.authorize(request, group)
-            body, status = host.proxy(self.action, payload)
-            if self.action == "brief" and status == 200:
-                if not isinstance(body.get("content"), str):
-                    raise ValueError("Invalid stored brief response")
-                response = HttpResponse(body["content"], content_type="text/markdown; charset=utf-8")
-                # Attachment headers are application-owned, never model output.
-                response["Content-Disposition"] = 'attachment; filename="hunch.md"'
-                response["X-Content-Type-Options"] = "nosniff"
-            else:
-                response = Response(browser_value(body), status=status)
+            run_id = integer(body["run_id"], "run_id")
+            host.authorize_native_run(request, group, run_id)
+            result, status = host.proxy_native("brief", {**scope_for(group), "run_id": run_id})
+            if status != 200:
+                return private_response(result, status)
+            if not isinstance(result.get("content"), str):
+                raise ValueError("Invalid stored brief response")
+            response = HttpResponse(result["content"], content_type="text/markdown; charset=utf-8")
+            response["Content-Disposition"] = 'attachment; filename="hunch.md"'
+            response["X-Content-Type-Options"] = "nosniff"
             response["Cache-Control"] = "private, no-store"
             return response
+
+    class Cancel(Base):
+        def post(self, request, group):
+            body = object_body(request.data)
+            if set(body) != {"run_id", "request_id", "expected_revision"}:
+                raise ParseError("run_id, request_id and expected_revision are required")
+            run_id = integer(body["run_id"], "run_id")
+            revision = body["expected_revision"]
+            if type(revision) is not int or revision < 0:
+                raise ParseError("expected_revision must be a nonnegative integer")
+            try:
+                request_id = str(UUID(body["request_id"]))
+            except (ValueError, TypeError, AttributeError):
+                raise ParseError("request_id must be a UUID") from None
+            host.authorize(request, group)
+            host.authorize_native_run(request, group, run_id, write=True)
+            result, status = host.proxy_native("update", {**scope_for(group), "run_id": run_id,
+                "payload": {"type": "stop", "request_id": request_id, "expected_revision": revision}})
+            return private_response(result, status)
 
     class Bridge(Base):
         authentication_classes = (host.viewer_authentication,)
 
         def post(self, request, group):
             verify_body_signature(request._request, settings.SEER_API_SHARED_SECRET)
-            host.authorize(request, group)
             body = object_body(request.data)
-            if set(body) - {"operation", "repository_id"}:
-                raise ParseError("Unexpected bridge fields")
             operation = body.get("operation")
-            if operation == "repository":
+            # Settling already accepted work does not perform AI work or expose
+            # artifacts. Opt-out must not strand the native run mirror.
+            host.authorize(request, group, require_ai=operation != "native_mirror")
+            fields = {"authorize": {"operation", "write"}, "native_mirror": {"operation", "run_id", "run_uuid"},
+                      "repository": {"operation", "repository_id"}}
+            if set(body) - fields.get(operation, {"operation"}):
+                raise ParseError("Unexpected bridge fields")
+            if operation == "authorize":
+                write = body.get("write", False)
+                if type(write) is not bool:
+                    raise ParseError("write must be a boolean")
+                host.authorize(request, group, write=write)
+                result = {"scope": scope_for(group), "can_write": host.can_write_issue(request, group)}
+            elif operation == "native_mirror":
+                run_id = integer(body.get("run_id"), "run_id")
+                try:
+                    run_uuid = str(UUID(body["run_uuid"]))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    raise ParseError("run_uuid must be a UUID") from None
+                result = {"ready": host.native_mirror_ready(group, run_id, run_uuid)}
+            elif operation == "repository":
                 result = host.describe_repository(group, body.get("repository_id"))
-            elif operation in {"authorize", "issue", "event", "repositories"}:
+            elif operation in {"issue", "event", "repositories"}:
                 result = host.evidence(group, operation)
             else:
                 raise NotFound("Unknown bridge operation")
@@ -150,23 +172,21 @@ def build_urlpatterns(host):
             return StreamingHttpResponse(result.content, status=result.status_code, headers=result.headers)
 
     def asset(request, name):
-        if name not in {"page.js", "page.css", "settings.js", "settings-model.js", "settings.css"}:
+        if name not in {"settings.js", "settings-model.js", "settings.css"}:
             raise NotFound()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
         response["X-Content-Type-Options"] = "nosniff"
         return response
 
-    patterns = [re_path(r"^stoopwatch/(?P<organization_id_or_slug>[^/]+)/(?P<issue_id>[0-9]+)/$",
-                        host.decorate(Page).as_view(), name="stoopwatch-issue"),
-                re_path(r"^stoopwatch/assets/(?P<name>page\.(?:js|css)|settings\.(?:js|css)|settings-model\.js)$", asset, name="stoopwatch-asset"),
-                re_path("^" + API_PREFIX + "bridge/$", host.decorate(Bridge).as_view(), name="stoopwatch-bridge"),
-                re_path("^" + API_PREFIX + r"dependencies/(?P<repository_id>[0-9]+)\.git/(?P<route>.+)$",
-                        host.decorate(Dependencies).as_view(), name="stoopwatch-dependency")]
-    for action in ("start", "state", "continue", "cancel", "brief"):
-        patterns.append(re_path("^" + API_PREFIX + action + "/$",
-                                host.decorate(Action).as_view(action=action), name=f"stoopwatch-{action}"))
-    return patterns
+    return [
+        re_path(r"^stoopwatch/assets/(?P<name>settings\.(?:js|css)|settings-model\.js)$", asset, name="stoopwatch-asset"),
+        re_path("^" + API_PREFIX + "brief/$", host.decorate(Brief).as_view(), name="stoopwatch-brief"),
+        re_path("^" + API_PREFIX + "cancel/$", host.decorate(Cancel).as_view(), name="stoopwatch-cancel"),
+        re_path("^" + API_PREFIX + "bridge/$", host.decorate(Bridge).as_view(), name="stoopwatch-bridge"),
+        re_path("^" + API_PREFIX + r"dependencies/(?P<repository_id>[0-9]+)\.git/(?P<route>.+)$",
+                host.decorate(Dependencies).as_view(), name="stoopwatch-dependency"),
+    ]
 
 
 def build_repository_urlpatterns(host):

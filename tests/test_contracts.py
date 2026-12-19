@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
 
 import httpx
 import jwt
@@ -25,8 +24,9 @@ from stoopwatch.auth import (
     viewer_token,
 )
 from stoopwatch.config import FileSecret, ModelProfile, Settings, load_settings, resolve_secret
-from stoopwatch.domain import Accepted, Actor, Principal, Scope, StoopwatchError
+from stoopwatch.domain import Actor, Principal, Scope, StoopwatchError
 from stoopwatch.models import ModelCatalog
+from stoopwatch.native_seer import NativeSeer
 from stoopwatch.server import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,7 +96,7 @@ async def test_catalog_exact_endpoint_and_no_fallback_capacities(tmp_path):
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps(catalog))
     profile = ModelProfile(provider="openai", model="m", base_url="https://model.example/coding/v1",
-                           api_key={"kind": "env", "name": "TEST_KEY"})
+                           credentials={"api_key": {"kind": "env", "name": "TEST_KEY"}})
     facts = await ModelCatalog("unused", path).resolve(profile)
     assert facts["catalog_provider"] == "coding" and facts["max_output_tokens"] == 12000
     capped = await ModelCatalog("unused", path).resolve(profile.model_copy(update={"max_output_tokens": 9000}))
@@ -109,46 +109,8 @@ async def test_catalog_exact_endpoint_and_no_fallback_capacities(tmp_path):
     assert offline["source"] == "operator"
 
 
-async def test_signed_ingress_binds_actor_and_scope_and_current_permissions():
-    service = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), secrets=[SECRET],
-        configuration=SimpleNamespace(project=AsyncMock(return_value=configuration().projects[0])),
-        bridge=SimpleNamespace(authorize=AsyncMock(), call=AsyncMock()),
-        store=SimpleNamespace(submit=AsyncMock(return_value=Accepted(1, uuid4(), 1)), read=AsyncMock(), cancel=AsyncMock()),
-        activity=Activity(stream=io.StringIO()))
-    app = create_app(configuration(), services=service)
-    async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
-        value = {"scope": SCOPE.model_dump(), "capability": "hunch", "stage": "investigate", "request_id": str(uuid4())}
-        body = json.dumps(value).encode()
-        headers = sign_headers(body, PRINCIPAL, SECRET)
-        assert (await client.post("/api/runs/start", content=body, headers=headers)).status_code == 200
-        service.store.submit.assert_awaited_once()
-        assert service.store.submit.call_args.args[1] == PRINCIPAL
-        assert (await client.post("/api/runs/start", content=body + b" ", headers=headers)).status_code == 401
-        changed = {**value, "scope": {**SCOPE.model_dump(), "project_id": 60}}
-        changed_body = json.dumps(changed).encode()
-        assert (await client.post("/api/runs/start", content=changed_body,
-            headers=sign_headers(changed_body, PRINCIPAL, SECRET))).status_code == 403
-        service.bridge.authorize.side_effect = StoopwatchError("forbidden", "Current access revoked")
-        assert (await client.post("/api/runs/start", content=body, headers=headers)).status_code == 403
-        service.store.submit.assert_awaited_once()
 
 
-@pytest.mark.parametrize("status,cancelled", [("cancelled", True)])
-async def test_cancel_ingress_preserves_receipt_status_and_idempotency_key(status, cancelled):
-    receipt = {"cancelled": cancelled, "status": status, "revision": 4}
-    output = io.StringIO()
-    service = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), secrets=[SECRET],
-        configuration=SimpleNamespace(project=AsyncMock(return_value=configuration().projects[0])),
-        bridge=SimpleNamespace(authorize=AsyncMock()),
-        store=SimpleNamespace(cancel=AsyncMock(return_value=receipt)), activity=Activity(stream=output))
-    app = create_app(configuration(), services=service)
-    value = {"scope": SCOPE.model_dump(), "run_id": 1, "expected_revision": 3, "request_id": str(uuid4())}
-    body = json.dumps(value).encode()
-    async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
-        response = await client.post("/api/runs/cancel", content=body, headers=sign_headers(body, PRINCIPAL, SECRET))
-    assert response.status_code == 200 and response.json() == receipt
-    service.store.cancel.assert_awaited_once_with(SCOPE, 1, PRINCIPAL, 3, request_id=UUID(value["request_id"]))
-    assert json.loads(output.getvalue())["event"] == "cancel_requested"
 
 
 @pytest.mark.parametrize("case", ["typo", "publish", "duplicate_repository", "removed_check"])
@@ -243,8 +205,8 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
     brief = {"filename": "hunch.md", "media_type": "text/markdown; charset=utf-8", "content": "# Hunch\nSaved evidence.\n"}
     run = {"id": 7, "scope": SCOPE.model_dump(), "revision": 3, "status": run_status, "capability": "hunch",
            "current_stage": "refine" if run_status == "running" else "investigate", "completed_stage": completed_stage,
-           "artifacts": artifacts if artifacts is not None else {"investigate": {"brief": brief, "repositories": [identity]}},
-           "commands": []}
+           "artifacts": artifacts if artifacts is not None else {"investigate": {"brief": brief, "repositories": [identity], "report": {"summary": "Saved evidence.", "diagnosis": "Observed failure", "reproduction_steps": [], "proposed_fix": []}}},
+           "commands": [], "owner_user_id": 73, "updated_at": "2026-12-19T00:00:00Z"}
     service = Services.__new__(Services)
     service.settings, service.secrets = settings, [SECRET]
     service.open, service.close = AsyncMock(), AsyncMock()
@@ -258,6 +220,12 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
     workflow = Workflow(settings, service.store, service.bridge, None, service.activity,
                         configuration=service.configuration)
     service.workflow = Capabilities({"hunch": workflow})
+    service.store.native = SimpleNamespace(scope=AsyncMock(return_value=SCOPE))
+    async def authorization(scope, principal):
+        await service.bridge.authorize(scope, principal)
+        return {"can_write": True}
+    service.bridge.authorization = authorization
+    service.native = NativeSeer(service)
     return service, brief
 
 
@@ -265,20 +233,20 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
 async def test_completed_artifacts_are_reauthorized_before_state_or_download(action):
     service, brief = readonly_service(run_status="running")
     app = create_app(service.settings, services=service)
-    body = json.dumps({"scope": SCOPE.model_dump(), "run_id": 7}).encode()
+    body = json.dumps({**(SCOPE.model_dump() if action == "brief" else {"organization_id": 41}), "run_id": 7}).encode()
     headers = sign_headers(body, PRINCIPAL, SECRET)
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
-        response = await client.post(f"/api/runs/{action}", content=body, headers=headers)
-        assert response.status_code == 200 and brief["content"] in response.text.replace("\\n", "\n")
+        response = await client.post(f"/v1/automation/explorer/{action}", content=body, headers=headers)
+        assert response.status_code == 200 and "Saved evidence." in response.text
         if action == "brief":
             assert response.json() == brief, "Export the completed investigation even while refinement runs"
         service.bridge.repository.assert_awaited_once_with(SCOPE, PRINCIPAL, 91)
         service.bridge.call.return_value = {"repositories": []}
-        revoked = await client.post(f"/api/runs/{action}", content=body, headers=headers)
+        revoked = await client.post(f"/v1/automation/explorer/{action}", content=body, headers=headers)
         assert revoked.status_code == 403 and "Saved evidence" not in revoked.text
         service.bridge.authorize.side_effect = StoopwatchError("forbidden", "Project access revoked")
         service.store.read.reset_mock()
-        revoked_project = await client.post(f"/api/runs/{action}", content=body, headers=headers)
+        revoked_project = await client.post(f"/v1/automation/explorer/{action}", content=body, headers=headers)
         assert revoked_project.status_code == 403 and "Saved evidence" not in revoked_project.text
         service.store.read.assert_not_awaited()
 
@@ -296,10 +264,10 @@ async def test_brief_download_errors_do_not_return_saved_content(case, status):
     elif case == "unknown_capability":
         service.store.read.return_value["capability"] = "unregistered"
     scope = SCOPE.model_copy(update={"organization_id": 42}) if case == "wrong_scope" else SCOPE
-    body = json.dumps({"scope": scope.model_dump(), "run_id": 7}).encode()
+    body = json.dumps({**scope.model_dump(), "run_id": 7}).encode()
     app = create_app(service.settings, services=service)
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
-        response = await client.post("/api/runs/brief", content=body, headers=sign_headers(body, PRINCIPAL, SECRET))
+        response = await client.post("/v1/automation/explorer/brief", content=body, headers=sign_headers(body, PRINCIPAL, SECRET))
     assert response.status_code == status and "Saved evidence" not in response.text
 
 

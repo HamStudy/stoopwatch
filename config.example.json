@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "database": {
     "kind": "env",
     "name": "STOOPWATCH_DATABASE_URL"
@@ -12,6 +12,10 @@
         "name": "SEER_API_SHARED_SECRET"
       }
     ],
+    "rpc_secret": {
+      "kind": "env",
+      "name": "SEER_RPC_SHARED_SECRET"
+    },
     "scm_rpc_secret": {
       "kind": "env",
       "name": "SCM_RPC_SHARED_SECRET"
@@ -28,9 +32,11 @@
       "api_mode": "chat",
       "model": "glm-5.3-flash",
       "base_url": "https://api.z.ai/api/coding/paas/v4",
-      "api_key": {
-        "kind": "env",
-        "name": "ZAI_API_KEY"
+      "credentials": {
+        "api_key": {
+          "kind": "env",
+          "name": "ZAI_API_KEY"
+        }
       },
       "catalog_provider": "zai-coding-plan",
       "settings": {},

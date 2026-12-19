@@ -1,182 +1,129 @@
-# Stoopwatch acceptance evidence
+# Acceptance and release checks
 
-Updated **2026-12-19**. No existing Sentry deployment, Kubernetes workload or
-GitLab project was changed. No Docker daemon, container build or VM was started.
-PostgreSQL tests used a disposable native localhost process and isolated databases.
+This document separates local evidence from an installed Sentry deployment test.
+Release **0.3.0a1** replaces the standalone issue workflow with native Sentry
+integration. Previous release test counts do not establish acceptance for it.
+No production Sentry or Kubernetes deployment is changed by these checks.
 
-## Automated verification
+## Local checks
 
-For **0.2.0a3**, **408 Python tests passed, zero skipped**, plus **23 JavaScript UI tests**.
-Ruff, Python compilation, JavaScript syntax and Git whitespace checks passed.
-Both wheels built; the shim wheel contains its page assets, no backend package,
-and no dependency declarations that could upgrade Sentry's environment. The image
-recipe/configuration snippet received static checks only.
+The release checks cover:
 
-Coverage includes:
+- Native Autofix dispatch/state/stop/brief contracts and real PostgreSQL queue,
+  request identity, revision, mirror correlation, callback delivery and leases.
+- Investigation/refinement with real Git and PostgreSQL, recursive submodules,
+  symlinks, large source, snapshot restoration and official locked skills.
+- PydanticAI tool loops against local HTTP/provider/MCP fixtures, current SDK
+  provider discovery, model metadata and structured credentials.
+- Django/DRF setup, settings, repository, bridge and download routes, including
+  CSRF, current permissions, native run binding and revoked access.
+- Configuration JavaScript and an isolated headless browser using real owned
+  assets with synthetic API responses. These fixtures make no provider calls.
+- The native frontend patch applied to the pinned Sentry source, targeted native
+  component tests, TypeScript checking, and production asset compilation.
+- Wheel contents and the source/frontend overlay manifest. A successful compile
+  is not an OCI image build or deployed-Sentry test.
 
-- Actual PydanticAI native provider HTTP/gRPC tool loops (including Google,
-  Bedrock/Mantle, Azure, Groq, Mistral, Cohere, Hugging Face, OpenRouter, Cloudflare,
-  xAI and gateway adapters), OpenAI Chat/Responses and Anthropic, read-only MCP,
-  configurable report correction, validated citations, GLM failure reasons,
-  cancellation, safe diagnostics and no hidden 50-request limit.
-- PostgreSQL request deduplication, actor/scope binding, revisions, explicit
-  retries, concurrent claims, cancellation and lease fencing.
-- Chunked snapshots with ordered chunks, length/hash validation, cross-run
-  rejection, cleanup, and metadata reads that do not load archive data.
-- Four concurrent paused snapshot uploads with successful heartbeat and state
-  operations; transfer cancellation rolls back uncommitted chunks.
-- Investigate → refine → refine across process/store reconstruction, with one
-  immutable source/skills/evidence archive per stage and separate agent state.
-- Real recursive Git checkouts, nested and repeated submodules, symlinks, native
-  SCM grant verification, fresh grants after spooling, and fetch-only transport.
-- Skills-lock v1/v2 integrity, supporting files, Git/local/npm/well-known sources,
-  matching installed `.agents/skills` reuse without network, and reuse of verified
-  skills after their upstream source changes. Official Skills handles separate
-  repository catalogs, untrusted instruction delivery and supporting resources;
-  the generic source reader retains access to oversized/binary resources.
-- PostgreSQL-backed organization profiles/project choices, cross-pod updates,
-  stale revisions including delete/recreate, reference-safe concurrent mutations,
-  encrypted organization-bound credentials, redacted responses/logs, and current
-  enablement/repository authorization during execution.
-- Real Django/DRF requests through the shim with explicit native Sentry boundaries:
-  session/CSRF, current access, repository linking, safe preview and authenticated
-  Markdown downloads. Settings routes add independent project/organization write
-  permissions, current signed authorization, CSRF and immutable route scope.
-  JavaScript behavior tests cover issue actions, provider-aware forms, credential
-  changes, independent drafts, safe saves, catalog refresh and validation focus.
+Local results on **2026-12-19**:
 
-The independent review identified cancellation during threaded archive restoration
-and database-pool starvation during concurrent transfers. Both were fixed and have
-regressions. Review also consolidated stage definitions and clarified provenance.
-The final targeted recheck found no remaining blocking issue; this is a review
-result, not proof that the software has no defects.
+- **461 Python tests passed, zero skipped**, with disposable PostgreSQL and the
+  patched Sentry source oracle enabled. This includes eight build-helper checks.
+- After the final native run-ID allocation change, **86 affected persistence,
+  workflow, configuration and native-contract tests passed** with real
+  PostgreSQL, including concurrent initialization, exact numeric representation,
+  restart continuity and native lifecycle/callback behavior.
+- **32 settings JavaScript tests** and **209 native Sentry frontend tests** passed.
+- Sentry TypeScript checking, changed-frontend lint, Python Ruff/undefined-name
+  checks and source whitespace checks passed. Unified patch files retain their
+  required blank-line context markers and are checked by actual patch application.
+- Actual settings assets were exercised in an isolated headless browser: simple
+  provider/model/key setup, Save and use, same-origin popup notifications,
+  repository link/unlink, read-only permissions and mobile layout. The API was a
+  synthetic fixture, not installed Sentry.
+- Both **0.3.0a1** wheels built. Shim assets and package separation were verified;
+  obsolete issue-page assets are absent.
+- A clean Sentry production frontend build and verified overlay export completed
+  (six Python runtime files plus compiled assets). The local build used **Node
+  22.22.1 / pnpm 12.10.1**, with the explicit development override. The production
+  instructions enforce upstream's Node **26.13.1** pin by default.
 
-The UI/skills review also found cancellation blocked after a project was disabled,
-skill alias/canonical-name mismatches, ambiguous optional-name discovery and
-recoverable official skill reads terminating at the SDK retry boundary. Each has
-a regression. The independent skills reviewer repeated the original failure
-cases successfully after the fixes, including binary-read recovery and correct
-evidence hashes; the cancellation regression exercises the signed API and actual
-PostgreSQL store while retaining current Sentry access and run ownership checks.
+The OCI image was **not** built or deployed. No running Sentry, Kubernetes cluster,
+real provider account or production database was used for these release checks.
+Installed-Sentry acceptance below remains outstanding. Native callbacks are
+acknowledged at the RPC boundary; Sentry can log/swallow internal hook failures,
+and a lost HTTP acknowledgement can repeat native notification effects.
 
-The model-setup review covered encrypted structured credentials, legacy envelope
-and schema compatibility, immutable deployment-profile tests, current native
-permissions, diagnostic deadlines and disconnect cleanup. It found and corrected
-stale worker catalog metadata, credential-switch event ordering, save acknowledgment
-handling, catalog refresh/source selection and disabled-control races.
+## Reproduce backend checks
 
-An isolated headless Chromium session exercised the real settings assets against
-`tests/settings_preview.py`, a localhost fixture with synthetic catalog/test
-responses and fake credentials. Checks covered provider search, Coding Plan
-endpoint selection, model selection, validation, explicit diagnostic consent,
-profile saving, independent project/model drafts, discard guards, read-only
-permissions and invalid-field keyboard focus. Desktop and 390-pixel mobile
-screenshots were inspected; both model and project mobile views had no horizontal
-overflow. Browser testing found native-fetch binding and validation-focus timing
-bugs; both were fixed with regressions and rechecked in the browser. The browser
-session and fixture servers were closed afterward.
-
-The **0.2.0a4 backend** follow-up adds direct monitoring environment variables.
-Its focused run passed **74 tests**: configuration/contracts plus actual stdio
-MCP subprocess isolation. These cover both namespaced and standard Sentry names,
-file/inline configuration, precedence, explicit disablement, DSN redaction and
-service initialization through a mocked reporter. An independent review repeated
-the 15 new monitoring tests successfully. No live telemetry or PostgreSQL process
-was needed for this follow-up; the full 0.2.0a3 suite was not repeated.
-
-## Large source and storage checks
-
-A real Git fixture contains **2,201 files**, **39,970,090 source bytes** and a
-**3,900,000-byte** file. It clones, snapshots and restores under a selected scratch
-path, preserving contents and cleaning up normally. Separate recursive fixtures
-verify pinned nested submodules and symlinks across restoration.
-
-An explicit real-PostgreSQL check stored and restored **1,073,807,361 bytes** in
-**129 chunks**, verifying the complete SHA-256. This exceeds the former single
-PostgreSQL-value boundary. Its files and database were removed afterward. It
-validates the storage path with a synthetic archive; it is not a performance
-benchmark of a production monorepo.
-
-Tool-level memory regressions exercise 32 MiB files and a generated 100,000-entry
-directory stream. Small requested windows retain under 4 MiB of traced Python
-allocations while preserving total lengths and hashes. Omitted window lengths
-still request the complete output; the SDK's active model conversation also
-remains in memory.
-
-## Live model
-
-The existing **Z.ai Coding Plan** account and **`glm-5.3-flash`** completed:
-
-- Tool admission: **2 model calls, 1 tool call** with a random local-file value.
-- Hunch investigation: **4 model calls, 3 tool calls**, producing a validated
-  report and Markdown handoff from a **64,072-byte** disposable source file.
-  Source remained unchanged; the report includes observed evidence, a proposed
-  fix and acceptance criteria. No verification command was executed.
-
-The first investigation exposed unsupported citation IDs. Citation checks now
-return corrective feedback inside the tool loop; exhausted correction attempts
-fail as `invalid_report`. The corrected live run passed. Credentials came from
-an existing ignored local reference and were not committed or logged.
-
-Model capacities came from models.dev's `zai-coding-plan` metadata: context
-1,000,000 and output 131,072. These are observed catalog values, not application
-defaults. Fixture/local tests do not call live Sentry or SCM services.
-
-A subsequent **official Skills** live check used a repository-local
-`skills-lock.json` to restore a skill and its supporting reference. GLM loaded
-the skill through PydanticAI Harness, read and cited the supporting file, and
-produced a validated brief: **4 model calls, 6 tool calls, 33,015 input tokens and
-956 output tokens**. The **64,072-byte** source file remained unchanged. This
-check also used disposable local source and did not contact Sentry or SCM.
-
-The provider-aware settings API was then checked with the same live account:
-an organization profile was saved through signed ingress, its credentials were
-encrypted in a disposable PostgreSQL database, and a subsequent test used the
-retained credential without resubmission. The native **Z.ai Coding Plan** profile
-passed the verified tool round trip in **7,751 ms**, with **2 model calls, 1 tool
-call, 841 input tokens and 36 output tokens**. The test emitted safe started/passed
-activity events, returned no secrets and removed its scratch workspace. Its
-database was dropped afterward. Sentry authorization was a fixture for this check;
-it does not constitute installed-Sentry acceptance.
-
-## Reproduce
-
-Install the dependencies described in [README.md](README.md). Provide a PostgreSQL
-role allowed to create disposable databases and a base database ending in `_test`:
+Install the locked environment with the `server`, `agent` and `test` extras.
+Provide a disposable local PostgreSQL URL ending in `_test`; the fixtures create
+and drop uniquely named test databases. Do not use a production database.
 
 ```sh
-export STOOPWATCH_TEST_DATABASE_URL='postgresql://USER:PASSWORD@HOST:PORT/stoopwatch_test'
-uv run --no-sync pytest -q tests
-uv run --no-sync ruff check .
-node --test tests/test_shim_page.mjs tests/test_settings_page.mjs
+uv sync --locked --extra server --extra agent --extra test
+export STOOPWATCH_TEST_DATABASE_URL=postgresql://USER@127.0.0.1:PORT/stoopwatch_test
+export STOOPWATCH_SENTRY_SOURCE=/build/sentry-hunch
+uv run --no-sync pytest -q
+node --test tests/test_settings_page.mjs
+uv run --no-sync ruff check src shim tests
+uv build --wheel --out-dir dist
+uv build --project shim --wheel --out-dir dist/sentry-shim
 ```
 
-Without the database variable, PostgreSQL tests skip; that is incomplete
-acceptance. Node is a development-test dependency only.
+Provider fixture tests bind localhost ports; the skills tests require ICU.
+Tests skip database scenarios if the test URL is absent and pinned source
+contracts if `STOOPWATCH_SENTRY_SOURCE` is absent, so inspect the skipped count.
+The source contract tests execute Sentry's actual serializer, trigger, dispatch,
+payload, continuation client, state models and stopping decisions with external
+framework/database/HTTP boundaries stubbed. They do not start a Sentry service.
+The native frontend build and validation commands are documented in the
+[image guide](deploy/sentry/README.md). The source pin and patch input/output hashes
+are part of the compatibility contract, not a guarantee for other Sentry releases.
 
-The optional large-snapshot check uses approximately 2 GiB of temporary files and
-removes its test database/files:
+A live provider probe is separate and billable. `stoopwatch probe-model --profile
+NAME` validates tool calling without issue/source data. `tests/live_hunch.py`
+exercises an investigation against disposable source; `--with-skill` also checks
+an official skill load and supporting-file citation. These probes do not contact
+Sentry, modify source or execute proposed verification commands.
 
-```sh
-uv run --no-sync python tests/large_snapshot.py
-```
+## Installed-Sentry acceptance
 
-Live checks are explicit and billable:
+Use an isolated Sentry installation/project, matching **0.3.0a1** backend and shim,
+the patched/built **26.11.0** frontend, and a fresh backend database at schema 2.
+Use the intended ingress, SSO/session middleware and custom image additions.
+There is no automatic migration from earlier Stoopwatch state or settings.
 
-```sh
-uv run --no-sync stoopwatch --config config.local.json probe-model --profile zai-coding
-uv run --no-sync python tests/live_hunch.py --config config.local.json --profile zai-coding --output hunch.md
-uv run --no-sync python tests/live_hunch.py --config config.local.json --profile zai-coding --with-skill --output hunch-with-skill.md
-```
+1. Open an issue normally. Confirm its built-in Hunch entry point works on
+   self-hosted Sentry without hosted-mode spoofing or the separate issue URL.
+   Confirm organization AI opt-out still prevents investigations.
+2. With no configured model, open settings from that panel. Choose a provider,
+   model and credentials; use **Save and use for this project**. Confirm popup
+   save/close refreshes readiness and credential values never return to the UI.
+   Check read-only users and project-vs-organization administrator permissions.
+3. Link a disposable GitLab repository from project settings. Include a pinned
+   private submodule, an in-workspace symlink, a large source file and a
+   `skills-lock.json` entry. Confirm source/skill evidence and exact pins appear
+   in the brief. An issue-only project must also be usable without repositories.
+4. Investigate from the built-in panel. Verify actual native Sentry run records,
+   progress polling, root-cause card and complete `hunch.md`. Check that native
+   result and completion-hook callbacks settle the run. No code-change or PR
+   claim should appear.
+5. Refine twice on the same native run, including identical user guidance. Check
+   distinct command request IDs, current revisions and an updated complete brief.
+   Retry a failed transport request; it must not execute the same command twice.
+6. Cancel active work, reject stale revisions, and revoke issue/repository access.
+   Exports must recheck access. Disable Hunch during a run and verify cancellation
+   and safe terminal state; saved source must not leak through status polling.
+7. Interrupt the callback connection and restore it. Confirm safe error logs,
+   visible delivery status and eventual native settlement without another model
+   call. Restart a backend worker and test two replicas claiming work; a lost
+   in-flight model call must not replay automatically.
+8. Inspect STDOUT and the configured monitoring project for useful safe failures.
+   Confirm logs and telemetry contain no prompts, model responses, event bodies,
+   source or credentials. Validate the image's health checks and writable scratch
+   volume under the intended Kubernetes security context.
 
-## Deployment validation still needed
-
-- Pristine installed Sentry's middleware, SSO, viewer-context propagation and
-  navigation. Django boundary tests are not installed-Sentry acceptance.
-- Real GitLab/GitHub integration refresh and streamed repository/submodule access
-  through the new shim in an installed Sentry instance.
-- Building and running the service image and custom Sentry image, then validating
-  the Kubernetes deployment. The supplied recipes/manifests were not deployed.
-- Any production cutover or migration from the earlier TypeScript implementation.
-  Stoopwatch intentionally uses a separate PostgreSQL schema and does not migrate
-  existing runs automatically.
+A deployed end-to-end pass must record image digests, backend/shim versions,
+Sentry source pin, project/issue/run IDs, model used and observed outcomes.
+Until that evidence exists, local native component/protocol checks must not be
+reported as a successful test of the running Sentry instance.

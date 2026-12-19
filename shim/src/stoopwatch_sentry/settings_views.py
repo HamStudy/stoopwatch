@@ -46,6 +46,8 @@ def build_settings_urlpatterns(host):
                 "@@PROJECT@@": getattr(project, "slug", project.id),
                 "@@ORGANIZATION@@": getattr(project.organization, "slug", project.organization_id),
                 "@@API@@": f"/api/0/projects/{project.organization_id}/{project.id}/stoopwatch/settings/",
+                "@@REPOSITORIES@@": f"/api/0/projects/{project.organization_id}/{project.id}/stoopwatch/repositories/",
+                "@@AVAILABLE_REPOSITORIES@@": f"/api/0/organizations/{project.organization_id}/repos/",
                 "@@PROFILES@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/",
                 "@@SETUP@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-setup/",
                 "@@CATALOG@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-catalog/",
@@ -103,7 +105,7 @@ def build_settings_urlpatterns(host):
             body, status = host.proxy_settings(action, {**payload, "organization_id": organization.id})
             return private_response(body, status)
 
-    profile_fields = {"name", "expected_revision", "profile", "api_key", "credentials", "clear_credentials"}
+    profile_fields = {"name", "expected_revision", "profile", "credentials", "clear_credentials"}
 
     class Setup(OrganizationBase):
         def get(self, request, organization):

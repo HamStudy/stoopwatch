@@ -2,6 +2,14 @@
 
 Hunch is Stoopwatch's investigation capability. It gathers evidence, proposes a fix, and produces a complete `hunch.md` handoff for an external agent. It does not edit source, execute verification commands, create branches, or publish merge requests. The optional `refine` stage makes a new complete brief from additional user guidance and the previous findings.
 
+The native Sentry issue panel dispatches `root_cause` to `investigate` and
+`solution` to `refine` through the same durable worker queue. Reports become
+native root-cause/solution artifacts plus a Hunch status/report artifact. Native
+run UUIDs identify Sentry's mirror; separate command request IDs and revisions
+identify refinements. Completion callbacks are delivered independently of agent
+execution, so a callback retry never makes another model call. The former
+standalone investigation page and generic run HTTP API are removed.
+
 Hunch uses **PydanticAI 2.82.0** for its tool loop, provider adapters, and MCP clients, and the official **PydanticAI Harness 0.82.0 `Skills` capability** for project guidance. Every investigation runs as a Python child process inside the existing Stoopwatch container. Stdio MCP servers are children in that same container. No Docker daemon, VM, executor service, or additional Kubernetes pod is involved.
 
 `AgentRunner.run(AgentRequest, on_checkpoint, on_activity)` returns a validated `InvestigationReport`, summary, usage, and runtime provenance. The model submits findings through the `submit_brief` output tool. Required sections separate observed evidence, diagnosis and confidence, alternative explanations, proposed fix, verification guidance, acceptance criteria, and unknowns. Referenced evidence must have been read during the investigation. The deterministic Markdown renderer adds repository identities, exact commits, submodule pins, source hashes, and collection warnings from runtime state rather than accepting invented provenance from the model. The shared CLI/UI model probe uses plain text output independently of the report contract. It reads a disposable random value through the real source tool and requires the model to return it. UI tests require explicit billing consent and visible diagnostic limits; these do not become investigation defaults.
@@ -24,7 +32,17 @@ Verified bytes are retained in the run checkpoint, so refinement does not depend
 
 Configured repository `verification_commands` are advisory commands included in the report context and Markdown. Hunch never executes them. The model can also propose verification commands, clearly separated from recorded observations.
 
-MCP configuration uses `{"mcpServers":{"name":{...}}}`. A server has either `command`/`args`/optional `env`/`cwd`, or `url`/optional `headers`. Optional `tools` restricts unprefixed tool names; the model sees names prefixed with the server name. Servers must be explicitly configured as read-only and authorized for the project and stage. The declaration is an operator trust contract: annotations do not make a write-capable executable safe. No MCP connection/read timeout is silently imposed. Tool calls within a reply run in order.
+Deployment MCP configuration uses the `mcp_servers` list shown in the
+[README](README.md#project-context-mcp-and-skills): `transport`, an argv `command`
+or `url`, `environment`, secret references, `read_only`, stages and optional
+`tools`. The workflow generates the child-runtime `mcpServers` object from those
+validated settings; that internal shape is not the deployment schema. Deployment
+configuration has no `cwd` option. Optional `tools` restricts unprefixed tool
+names; the model sees names prefixed with the server name. Servers must be
+explicitly configured as read-only and authorized for the project and stage. The
+declaration is an operator trust contract: annotations do not make a write-capable
+executable safe. No MCP connection/read timeout is silently imposed. Tool calls
+within a reply run in order.
 
 ## Checkpoints, interruption, and privacy
 

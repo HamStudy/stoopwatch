@@ -1,5 +1,7 @@
-"""Provider metadata and SDK construction shared by configuration, UI and workers.
+"""SDK-discovered providers with configuration shared by the UI and workers.
 
+PydanticAI owns adapter discovery and class resolution; these definitions add
+Hunch forms, endpoint presets and explicit unsupported-feature explanations.
 Only explicit credentials cross the worker's private pipe. Native SDK providers own
 protocol details; this module owns their deployment-facing configuration contract.
 """
@@ -12,9 +14,11 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from functools import cache
 from typing import Any
 
 from .domain import StoopwatchError
+from .provider_discovery import discover_providers
 
 
 def _field(name: str, label: str, kind: str = "text", *, required: bool = False,
@@ -85,45 +89,45 @@ def _compatible(identifier: str, label: str, sdk: str, endpoint: str | None, **k
                               catalog_ids=(identifier,), **kwargs)
 
 
-_PROVIDERS = [
-    _compatible("openai", "OpenAI", "openai.OpenAIProvider", "https://api.openai.com/v1",
+_PROVIDER_OPTIONS = [
+    _compatible("openai", "OpenAI", "openai", "https://api.openai.com/v1",
                 api_modes=("chat", "responses"), setting_fields=(*_COMMON_SETTINGS, _REASONING)),
-    _compatible("openai-compatible", "OpenAI-compatible endpoint", "openai.OpenAIProvider", None,
+    _compatible("openai-compatible", "OpenAI-compatible endpoint", "openai", None,
                 base_url_required=True, api_modes=("chat", "responses"), auth_modes=(_API_KEY, _NO_AUTH),
                 description="Custom gateways and local servers implementing OpenAI tool calling.",
                 setting_fields=(*_COMMON_SETTINGS, _REASONING)),
-    ProviderDefinition("anthropic", "Anthropic", "anthropic", "anthropic.AnthropicProvider", "https://api.anthropic.com",
+    ProviderDefinition("anthropic", "Anthropic", "anthropic", "anthropic", "https://api.anthropic.com",
                        catalog_ids=("anthropic",)),
-    ProviderDefinition("google", "Google Gemini", "google", "google.GoogleProvider", "https://generativelanguage.googleapis.com",
+    ProviderDefinition("google", "Google Gemini", "google", "google", "https://generativelanguage.googleapis.com",
                        catalog_ids=("google",)),
-    ProviderDefinition("google-vertex", "Google Vertex AI", "google", "google_cloud.GoogleCloudProvider",
+    ProviderDefinition("google-vertex", "Google Vertex AI", "google", "google-cloud",
         catalog_ids=("google-vertex",), auth_modes=(
             _auth("service_account", "Service account JSON", _field("service_account_json", "Service account JSON", "textarea", required=True),
                   description="Stored encrypted; refreshed by Google's authentication library."),
         ), option_fields=(_field("project", "Google Cloud project", required=True),
                           _field("location", "Location", required=True, help="Choose a location where your model is available, such as us-central1."))),
-    ProviderDefinition("google-vertex-express", "Google Vertex AI Express", "google", "google_cloud.GoogleCloudProvider",
+    ProviderDefinition("google-vertex-express", "Google Vertex AI Express", "google", "google-cloud",
         catalog_ids=("google-vertex",), description="Vertex AI Express Mode using an API key; no cloud project credentials required."),
-    ProviderDefinition("google-interactions", "Google Interactions", "google-interactions", "google.GoogleProvider",
+    ProviderDefinition("google-interactions", "Google Interactions", "google-interactions", "google",
         "https://generativelanguage.googleapis.com", catalog_ids=("google",),
         description="Google's stateless Interactions API through PydanticAI, with server storage disabled."),
-    ProviderDefinition("cloudflare", "Cloudflare Workers AI", "cloudflare", "cloudflare.CloudflareProvider",
+    ProviderDefinition("cloudflare", "Cloudflare Workers AI", "cloudflare", "cloudflare",
         catalog_ids=("cloudflare-workers-ai",), option_fields=(_field("account_id", "Cloudflare account ID",
             help="Required unless you supply a custom account-scoped endpoint."),)),
-    ProviderDefinition("gateway", "Pydantic AI Gateway", "gateway", "gateway.gateway_provider",
+    ProviderDefinition("gateway", "Pydantic AI Gateway", "gateway", "gateway",
         api_modes=("chat", "responses"), option_fields=(
             _field("upstream_provider", "Upstream API", "select", required=True, default="openai",
                    choices=("openai", "anthropic", "google", "google-cloud", "groq", "bedrock")),
             _field("route", "Gateway route", help="Optional custom gateway route.")),
         description="Use a Pydantic AI Gateway API key; the upstream API determines the native model adapter."),
-    ProviderDefinition("bedrock-mantle", "Amazon Bedrock Mantle", "bedrock-mantle", "bedrock_mantle.BedrockMantleProvider",
+    ProviderDefinition("bedrock-mantle", "Amazon Bedrock Mantle", "bedrock-mantle", "bedrock-mantle",
         api_modes=("responses", "chat"), catalog_ids=("amazon-bedrock",), auth_modes=(_API_KEY, _AWS_KEYS),
         option_fields=(_field("region_name", "AWS region", required=True),),
         description="Native Mantle model routing using a Bedrock API key or explicit AWS credentials."),
-    ProviderDefinition("bedrock", "Amazon Bedrock", "bedrock", "bedrock.BedrockProvider", catalog_ids=("amazon-bedrock",),
+    ProviderDefinition("bedrock", "Amazon Bedrock", "bedrock", "bedrock", catalog_ids=("amazon-bedrock",),
         auth_modes=(_API_KEY, _AWS_KEYS),
         option_fields=(_field("region_name", "AWS region", required=True, help="For example us-east-1."),)),
-    _compatible("azure", "Azure OpenAI", "azure.AzureProvider", None, base_url_required=True,
+    _compatible("azure", "Azure OpenAI", "azure", None, base_url_required=True,
                 model_label="Deployment name", model_help="Your Azure deployment name; choose its underlying model in the catalog separately.",
                 catalog_selection_sets_model=False,
                 api_modes=("chat", "responses"),
@@ -131,40 +135,40 @@ _PROVIDERS = [
                 auth_modes=(_API_KEY, _auth("entra_token", "Microsoft Entra token",
                     _field("azure_ad_token", "Access token", "password", required=True))),
                 setting_fields=(*_COMMON_SETTINGS, _REASONING)),
-    ProviderDefinition("groq", "Groq", "groq", "groq.GroqProvider", "https://api.groq.com", catalog_ids=("groq",)),
-    ProviderDefinition("mistral", "Mistral", "mistral", "mistral.MistralProvider", "https://api.mistral.ai", catalog_ids=("mistral",)),
-    ProviderDefinition("cohere", "Cohere", "cohere", "cohere.CohereProvider", "https://api.cohere.com", catalog_ids=("cohere",)),
-    ProviderDefinition("huggingface", "Hugging Face", "huggingface", "huggingface.HuggingFaceProvider", catalog_ids=("huggingface",),
+    ProviderDefinition("groq", "Groq", "groq", "groq", "https://api.groq.com", catalog_ids=("groq",)),
+    ProviderDefinition("mistral", "Mistral", "mistral", "mistral", "https://api.mistral.ai", catalog_ids=("mistral",)),
+    ProviderDefinition("cohere", "Cohere", "cohere", "cohere", "https://api.cohere.com", catalog_ids=("cohere",)),
+    ProviderDefinition("huggingface", "Hugging Face", "huggingface", "huggingface", catalog_ids=("huggingface",),
         option_fields=(_field("provider_name", "Inference provider", help="Leave blank for automatic routing."),)),
-    ProviderDefinition("openrouter", "OpenRouter", "openrouter", "openrouter.OpenRouterProvider", "https://openrouter.ai/api/v1",
+    ProviderDefinition("openrouter", "OpenRouter", "openrouter", "openrouter", "https://openrouter.ai/api/v1",
         catalog_ids=("openrouter",), option_fields=(_field("app_url", "Application URL"), _field("app_title", "Application title"))),
-    ProviderDefinition("xai", "xAI", "xai", "xai.XaiProvider", catalog_ids=("xai",), base_url_supported=False,
+    ProviderDefinition("xai", "xAI", "xai", "xai", catalog_ids=("xai",), base_url_supported=False,
         option_fields=(_field("api_host", "gRPC API host", help="Leave blank for the xAI SDK default."),)),
     *[_compatible(*row) for row in (
-        ("otari", "Otari", "otari.OtariProvider", "https://api.otari.ai/api/v1"),
-        ("stav", "Stav", "stav.StavProvider", "https://api.stav.ai/v1"),
-        ("deepseek", "DeepSeek", "deepseek.DeepSeekProvider", "https://api.deepseek.com"),
-        ("alibaba", "Alibaba", "alibaba.AlibabaProvider", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
-        ("fireworks", "Fireworks AI", "fireworks.FireworksProvider", "https://api.fireworks.ai/inference/v1"),
-        ("together", "Together AI", "together.TogetherProvider", "https://api.together.xyz/v1"),
-        ("moonshotai", "Moonshot AI", "moonshotai.MoonshotAIProvider", "https://api.moonshot.ai/v1"),
-        ("sambanova", "SambaNova", "sambanova.SambaNovaProvider", "https://api.sambanova.ai/v1"),
-        ("nebius", "Nebius", "nebius.NebiusProvider", "https://api.studio.nebius.com/v1"),
-        ("ovhcloud", "OVHcloud", "ovhcloud.OVHcloudProvider", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
-        ("github", "GitHub Models", "github.GitHubProvider", "https://models.github.ai/inference"),
-        ("vercel", "Vercel AI Gateway", "vercel.VercelProvider", "https://ai-gateway.vercel.sh/v1"),
-        ("cerebras", "Cerebras", "cerebras.CerebrasProvider", "https://api.cerebras.ai/v1"),
-        ("crusoe", "Crusoe", "crusoe.CrusoeProvider", "https://api.inference.crusoecloud.com/v1"),
-        ("meta", "Meta", "meta.MetaProvider", "https://api.meta.ai/v1"),
-        ("zai", "Z.ai", "zai.ZaiProvider", "https://api.z.ai/api/paas/v4"),
-        ("zai-coding-plan", "Z.ai Coding Plan", "zai.ZaiProvider", "https://api.z.ai/api/coding/paas/v4"),
+        ("otari", "Otari", "otari", "https://api.otari.ai/api/v1"),
+        ("stav", "Stav", "stav", "https://api.stav.ai/v1"),
+        ("deepseek", "DeepSeek", "deepseek", "https://api.deepseek.com"),
+        ("alibaba", "Alibaba", "alibaba", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+        ("fireworks", "Fireworks AI", "fireworks", "https://api.fireworks.ai/inference/v1"),
+        ("together", "Together AI", "together", "https://api.together.xyz/v1"),
+        ("moonshotai", "Moonshot AI", "moonshotai", "https://api.moonshot.ai/v1"),
+        ("sambanova", "SambaNova", "sambanova", "https://api.sambanova.ai/v1"),
+        ("nebius", "Nebius", "nebius", "https://api.studio.nebius.com/v1"),
+        ("ovhcloud", "OVHcloud", "ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"),
+        ("github", "GitHub Models", "github", "https://models.github.ai/inference"),
+        ("vercel", "Vercel AI Gateway", "vercel", "https://ai-gateway.vercel.sh/v1"),
+        ("cerebras", "Cerebras", "cerebras", "https://api.cerebras.ai/v1"),
+        ("crusoe", "Crusoe", "crusoe", "https://api.inference.crusoecloud.com/v1"),
+        ("meta", "Meta", "meta", "https://api.meta.ai/v1"),
+        ("zai", "Z.ai", "zai", "https://api.z.ai/api/paas/v4"),
+        ("zai-coding-plan", "Z.ai Coding Plan", "zai", "https://api.z.ai/api/coding/paas/v4"),
     )],
-    _compatible("ollama", "Ollama", "ollama.OllamaProvider", "http://localhost:11434/v1", auth_modes=(_NO_AUTH, _API_KEY)),
-    _compatible("vllm", "vLLM", "vllm.VLLMProvider", "http://localhost:8000/v1", auth_modes=(_NO_AUTH, _API_KEY)),
-    _compatible("litellm", "LiteLLM proxy", "litellm.LiteLLMProvider", None, base_url_required=True,
+    _compatible("ollama", "Ollama", "ollama", "http://localhost:11434/v1", auth_modes=(_NO_AUTH, _API_KEY)),
+    _compatible("vllm", "vLLM", "vllm", "http://localhost:8000/v1", auth_modes=(_NO_AUTH, _API_KEY)),
+    _compatible("litellm", "LiteLLM proxy", "litellm", None, base_url_required=True,
                 auth_modes=(_API_KEY, _NO_AUTH)),
-    _compatible("heroku", "Heroku", "heroku.HerokuProvider", None, base_url_required=True),
-    _compatible("snowflake", "Snowflake Cortex", "snowflake.SnowflakeProvider", None, base_url_required=True,
+    _compatible("heroku", "Heroku", "heroku", None, base_url_required=True),
+    _compatible("snowflake", "Snowflake Cortex", "snowflake", None, base_url_required=True,
         description="Use your Snowflake Cortex OpenAI-compatible endpoint and a programmatic access token."),
     *[ProviderDefinition(identifier, label, "unavailable", "", base_url_supported=False,
         unavailable_reason=reason) for identifier, label, reason in (
@@ -180,18 +184,56 @@ _PROVIDERS = [
         for identifier, label in (("openai-chatgpt", "ChatGPT subscription"), ("openai-codex", "Codex subscription"),
                                   ("github-copilot", "GitHub Copilot subscription"))],
 ]
-_PROVIDERS = [replace(provider, unavailable_reason="GitHub Models was retired on July 30, 2026; its inference API is no longer available.")
-              if provider.id == "github" else provider for provider in _PROVIDERS]
-_REGISTRY = {provider.id: provider for provider in _PROVIDERS}
+_PROVIDER_OPTIONS = [replace(provider, unavailable_reason="GitHub Models was retired on July 30, 2026; its inference API is no longer available.")
+              if provider.id == "github" else provider for provider in _PROVIDER_OPTIONS]
+
+
+@cache
+def _registry() -> dict[str, ProviderDefinition]:
+    """Overlay Hunch configuration on the SDK's installed-provider inventory.
+
+    Profile IDs remain stable (including endpoint variants such as Coding Plan).
+    SDK aliases collapse to one adapter; newly discovered adapters stay visible
+    even before Hunch has configuration and runtime handling for them.
+    """
+    installed = discover_providers()
+    names = {name for provider in installed for name in provider.names}
+    definitions = {}
+    covered = set()
+    for provider in _PROVIDER_OPTIONS:
+        sdk_name = "gateway/openai" if provider.sdk_provider == "gateway" else provider.sdk_provider
+        covered.update((provider.id, sdk_name))
+        present = sdk_name in names
+        if provider.family == "gateway":
+            upstream = next(option for option in provider.option_fields if option["name"] == "upstream_provider")
+            choices = [option for option in upstream["options"] if option["value"] in names]
+            default = upstream["default"] if upstream["default"] in names else choices[0]["value"] if choices else None
+            provider = replace(provider,
+                api_modes=provider.api_modes if "openai" in names else ("chat",),
+                option_fields=tuple({**option, "options": choices, "default": default}
+                    if option["name"] == "upstream_provider" else option for option in provider.option_fields))
+            present = present and bool(choices)
+        if provider.available and not present:
+            provider = replace(provider, unavailable_reason=
+                "The PydanticAI adapter dependencies are not installed. Install Stoopwatch's agent extra in the service image.")
+        definitions[provider.id] = provider
+    for provider in installed:
+        if covered.intersection(provider.names):
+            continue
+        identifier = next((name for name in provider.names if name[0].islower()), provider.names[0])
+        definitions[identifier] = ProviderDefinition(identifier, provider.class_key, "unavailable", "", base_url_supported=False,
+            description="Discovered from the installed PydanticAI provider schema.",
+            unavailable_reason="This PydanticAI adapter does not yet have Hunch configuration and runtime support.")
+    return definitions
 
 
 def provider_catalog() -> list[dict]:
-    return [provider.public() for provider in _PROVIDERS]
+    return [provider.public() for provider in _registry().values()]
 
 
 def get_provider(identifier: str) -> ProviderDefinition:
     try:
-        return _REGISTRY[identifier]
+        return _registry()[identifier]
     except KeyError:
         error = StoopwatchError("configuration", "The selected model provider is not supported")
         error.details = {"field_errors": {"provider": "Choose a supported provider"}}
@@ -258,17 +300,13 @@ def resolve_profile_credentials(profile: Any, base: Any = None) -> dict[str, str
     from .config import resolve_secret
     credentials = {name: resolve_secret(reference, base).get_secret_value()
                    for name, reference in profile.credentials.items()}
-    if profile.api_key is not None:
-        if "api_key" in credentials:
-            raise StoopwatchError("configuration", "Configure api_key once, as a legacy key or a named credential")
-        credentials["api_key"] = resolve_secret(profile.api_key, base).get_secret_value()
     validate_profile(profile, credentials)
     return credentials
 
 
 def runtime_model(profile: Any, credentials: Mapping[str, str], facts: Mapping[str, Any]) -> dict:
     validate_profile(profile, credentials)
-    return {**profile.model_dump(exclude={"api_key", "credentials"}), **facts, "credentials": dict(credentials)}
+    return {**profile.model_dump(exclude={"credentials"}), **facts, "credentials": dict(credentials)}
 
 
 def _single_attempt_provider(factory: Any, *args: Any, **kwargs: Any) -> Any:
@@ -314,7 +352,7 @@ async def build_model(config: dict[str, Any]) -> tuple[Any, ModelResources, dict
 async def _build_model(config: dict[str, Any], resources: ModelResources) -> tuple[Any, ModelResources, dict[str, Any]]:
     from .config import ModelOptions
     definition = get_provider(config["provider"])
-    credentials = config.get("credentials") or ({"api_key": config["api_key"]} if config.get("api_key") else {})
+    credentials = config.get("credentials", {})
     options = ModelOptions.model_validate({key: value for key, value in config.items() if key in ModelOptions.model_fields})
     validate_profile(options, credentials)
     if type(config.get("context_window")) is not int or type(config.get("output_limit")) is not int:
@@ -329,8 +367,9 @@ async def _build_model(config: dict[str, Any], resources: ModelResources) -> tup
     provider_options = {item["name"]: options.provider_options.get(item["name"], item.get("default"))
                         for item in definition.option_fields}
     provider_options = {key: value for key, value in provider_options.items() if value is not None and value != ""}
-    module, name = definition.sdk_provider.split(".")
-    provider_class = getattr(importlib.import_module(f"pydantic_ai.providers.{module}"), name)
+    from pydantic_ai.providers import infer_provider_class
+    from pydantic_ai.providers.gateway import gateway_provider
+    provider_class = gateway_provider if definition.family == "gateway" else infer_provider_class(definition.sdk_provider)
     clients = resources.clients
     key = credentials.get("api_key")
     kwargs: dict[str, Any] = {"api_key": key, **provider_options}

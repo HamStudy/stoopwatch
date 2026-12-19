@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from .auth import sign_headers
+from .auth import body_signature, sign_headers
 from .domain import Principal, Scope, StoopwatchError
 
 
@@ -16,15 +16,16 @@ def encoded(value: Any) -> bytes:
 
 
 class SentryBridge:
-    def __init__(self, base_url: str, secret: str, scm_secret: str, client: httpx.AsyncClient, activity=None):
+    def __init__(self, base_url: str, secret: str, scm_secret: str, client: httpx.AsyncClient, activity=None, *, rpc_secret: str):
         self.base_url = base_url.rstrip("/")
         self.secret, self.scm_secret, self.client = secret, scm_secret, client
         self.activity = activity
+        self.rpc_secret = rpc_secret
         self.timeout_seconds = client.timeout.read
 
     async def call(self, scope: Scope, principal: Principal, operation: str, **arguments: Any) -> Any:
         principal.assert_scope(scope)
-        if operation not in {"authorize", "issue", "event", "repositories", "repository"}:
+        if operation not in {"authorize", "issue", "event", "repositories", "repository", "native_mirror"}:
             raise StoopwatchError("invalid_request", "Unknown Sentry evidence operation")
         body = encoded({"operation": operation, **arguments})
         path = f"/api/0/organizations/{scope.organization_id}/issues/{scope.group_id}/stoopwatch/bridge/"
@@ -33,8 +34,25 @@ class SentryBridge:
             raise StoopwatchError("forbidden", "The issue no longer belongs to the authorized project")
         return value
 
-    async def authorize(self, scope: Scope, principal: Principal) -> None:
-        await self.call(scope, principal, "authorize")
+    async def authorization(self, scope: Scope, principal: Principal, *, write: bool = False) -> dict:
+        return await self.call(scope, principal, "authorize", **({"write": True} if write else {}))
+
+    async def authorize(self, scope: Scope, principal: Principal, *, write: bool = False) -> None:
+        await self.authorization(scope, principal, write=write)
+
+    async def native_mirror_ready(self, scope: Scope, principal: Principal, run_id: int, run_uuid: str) -> bool:
+        value = await self.call(scope, principal, "native_mirror", run_id=run_id, run_uuid=run_uuid)
+        return value.get("ready") is True
+
+    async def native_callback(self, principal: Principal, method: str, arguments: dict) -> None:
+        if method not in {"deliver_feature_result", "call_on_completion_hook"}:
+            raise StoopwatchError("invalid_request", "Unknown native completion callback")
+        if arguments.get("organization_id") != principal.organization_id:
+            raise StoopwatchError("forbidden", "The callback organization does not match the initiating user")
+        body = encoded({"args": arguments})
+        headers = sign_headers(body, principal, self.secret)
+        headers["Authorization"] = body_signature(body, self.rpc_secret)
+        await self.request("POST", f"/api/0/internal/seer-rpc/{method}/", body, headers, empty_ok=True)
 
     async def authorize_settings(self, principal: Principal, organization_id: int, *,
                                  project_id: int | None = None, write: bool = False) -> None:
@@ -72,7 +90,7 @@ class SentryBridge:
         return await self.request("POST" if action else "GET", "/api/0/internal/scm-rpc/", body, headers)
 
     async def request(self, method: str, path: str, body: bytes | None,
-                      headers: dict[str, str]) -> Any:
+                      headers: dict[str, str], *, empty_ok: bool = False) -> Any:
         status = None
         try:
             response = await self.client.request(method, self.base_url + path, content=body, headers=headers,
@@ -83,6 +101,8 @@ class SentryBridge:
             if response.status_code == 404:
                 raise StoopwatchError("not_found", "The requested Sentry resource was not found")
             response.raise_for_status()
+            if empty_ok and not response.content:
+                return None
             return response.json()
         except (httpx.HTTPError, ValueError, StoopwatchError) as exc:
             error = exc if isinstance(exc, StoopwatchError) else StoopwatchError(

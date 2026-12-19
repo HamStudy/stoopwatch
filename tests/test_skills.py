@@ -338,7 +338,7 @@ async def test_official_optional_name_uses_original_directory_during_source_disc
     assert result["source_paths"]["SKILL.md"] == ["guidance/repair/SKILL.md"]
 
 
-async def test_cached_skill_names_are_migrated_from_verified_bytes_without_fetching(tmp_path, monkeypatch):
+async def test_cached_skill_names_and_verified_bytes_are_retained_without_fetching(tmp_path, monkeypatch):
     from stoopwatch.capabilities.hunch.workflow import Workflow
 
     root = tmp_path / "job"
@@ -353,16 +353,13 @@ async def test_cached_skill_names_are_migrated_from_verified_bytes_without_fetch
     workflow = object.__new__(Workflow)
     stored = {}
     [prepared], _ = await workflow._skills(root, 1, stored, workspace, git)
-    cache = stored["skills"]
-    cache.pop("catalog_version")
-    cache["rows"][0]["name"] = cache["rows"][0].pop("lock_name")
     (workspace / "guidance/SKILL.md").unlink()
 
     async def forbidden(*_):
-        raise AssertionError("Migration must use the verified snapshot, not the upstream")
+        raise AssertionError("Refinement must use the verified snapshot, not the upstream")
 
     monkeypatch.setattr(SkillsResolver, "restore", forbidden)
-    [migrated], changed = await workflow._skills(root, 1, stored, workspace, git)
-    assert not changed and migrated["name"] == "repair" and migrated["lock_name"] == alias
-    assert migrated["path"] == prepared["path"] and stored["skills"]["catalog_version"] == 1
-    assert (Path(migrated["path"]) / "SKILL.md").read_bytes() == installed
+    [retained], changed = await workflow._skills(root, 1, stored, workspace, git)
+    assert not changed and retained["name"] == "repair" and retained["lock_name"] == alias
+    assert retained["path"] == prepared["path"]
+    assert (Path(retained["path"]) / "SKILL.md").read_bytes() == installed
