@@ -250,7 +250,8 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
     service.bridge = SimpleNamespace(authorize=AsyncMock(), repository=AsyncMock(return_value=identity),
         call=AsyncMock(return_value={"repositories": [{"repository_id": 91}]}))
     service.client = SimpleNamespace(aclose=AsyncMock())
-    service.configuration = SimpleNamespace(project=AsyncMock(return_value=project))
+    service.configuration = SimpleNamespace(project=AsyncMock(return_value=project),
+        catalog=ModelCatalog(settings.catalog_url, settings.catalog_file))
     workflow = Workflow(settings, service.store, service.bridge, None, service.activity,
                         configuration=service.configuration)
     service.workflow = Capabilities({"hunch": workflow})

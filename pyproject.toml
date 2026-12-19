@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stoopwatch"
-version = "0.2.0a2"
+version = "0.2.0a3"
 description = "A self-hosted Sentry companion with Hunch AI investigation briefs"
 requires-python = ">=3.13,<3.15"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ dependencies = ["pydantic>=2.13.5,<3", "httpx>=0.28,<1", "PyJWT[crypto]>=2.15,<3
 
 [project.optional-dependencies]
 server = ["fastapi==0.168.1", "uvicorn>=0.38,<1", "psycopg[binary,pool]==3.3.10", "sentry-sdk>=2,<3"]
-agent = ["pydantic-ai-slim[openai,anthropic,mcp]==2.82.0", "pydantic-ai-harness[skills]==0.82.0", "PyICU>=2,<3"]
+agent = ["pydantic-ai-slim[openai,anthropic,google,bedrock,bedrock-mantle,groq,mistral,cohere,huggingface,openrouter,xai,cerebras,zai,mcp]==2.82.0", "pydantic-ai-harness[skills]==0.82.0", "PyICU>=2,<3"]
 test = ["pytest>=9,<10", "pytest-asyncio>=1,<2", "asgi-lifespan>=2,<3", "ruff>=0.14,<1", "django>=5.2,<6", "djangorestframework>=3.16,<4", "msgspec>=0.20,<1", "sentry-scm==4.0.0"]
 
 [project.scripts]

@@ -170,34 +170,29 @@ def _tools(request: AgentRequest, sources: dict[str, dict] | None = None, *,
     return [list_source, read_source]
 
 
-def _model(config: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
-    from anthropic import AsyncAnthropic
-    from openai import AsyncOpenAI
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+async def _model(config: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+    from stoopwatch.providers import build_model
+    return await build_model(config)
 
-    if not isinstance(config.get("context_window"), int) or not isinstance(config.get("output_limit"), int):
-        raise StoopwatchError("invalid_request", "Detected model capacities are required")
-    output = config.get("max_output_tokens") or config["output_limit"]
-    if output <= 0 or output > config["output_limit"]:
-        raise StoopwatchError("invalid_request", "The configured output limit exceeds model capacity")
-    settings = {**config.get("settings", {}), "max_tokens": output}
-    kwargs = {"api_key": config["api_key"], "base_url": config["base_url"], "max_retries": 0,
-              "timeout": config.get("timeout_seconds")}
-    if config["provider"] == "anthropic":
-        client = AsyncAnthropic(**kwargs)
-        model = AnthropicModel(config["model"], provider=AnthropicProvider(anthropic_client=client),
-                               profile=config.get("sdk_profile"))
-    elif config["provider"] == "openai":
-        client = AsyncOpenAI(**kwargs)
-        provider = OpenAICompatibleProvider("stoopwatch-configured", openai_client=client, profile=config.get("sdk_profile"))
-        factory = OpenAIResponsesModel if config.get("api_mode") == "responses" else OpenAIChatModel
-        model = factory(config["model"], provider=provider)
+
+def _check_finish_reason(response: Any) -> None:
+    """Trust SDK normalization for native APIs, retaining known gateway failure reasons."""
+    raw = (response.provider_details or {}).get("finish_reason")
+    kinds = {"length": "model_truncated", "max_tokens": "model_truncated",
+             "max_output_tokens": "model_truncated", "refusal": "model_policy_refusal",
+             "sensitive": "model_policy_refusal", "content_filter": "model_policy_refusal",
+             "model_context_window_exceeded": "model_context_window_exceeded",
+             "network_error": "model_response_error", "failed": "model_response_error",
+             "incomplete": "model_response_error"}
+    if isinstance(raw, str) and raw in kinds:
+        reason = raw
+    elif response.finish_reason in {"stop", "tool_call"}:
+        return
     else:
-        raise StoopwatchError("invalid_request", "Unsupported model API dialect")
-    return model, client, settings
+        reason = response.finish_reason if response.finish_reason in kinds else "unknown"
+    error = StoopwatchError(kinds.get(reason, "model_response_error"), "The model response failed")
+    error.details = {"finish_reason": reason}
+    raise error
 
 
 def _usage(usage: Any, messages: list[Any]) -> dict[str, int]:
@@ -271,7 +266,8 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     path = request.state_dir / "agent.json"
     identity = hashlib.sha256(json.dumps({"stage": request.stage, "prompt": request.prompt,
         "model": request.model["model"], "provider": request.model["provider"],
-        "base_url": request.model["base_url"]}, sort_keys=True).encode()).hexdigest()
+        "base_url": request.model.get("base_url"), "api_mode": request.model.get("api_mode", "chat"),
+        "provider_options": request.model.get("provider_options", {})}, sort_keys=True).encode()).hexdigest()
     checkpoint = json.loads(path.read_text()) if path.exists() else None
     if checkpoint and (checkpoint.get("version") != 1 or checkpoint.get("identity") != identity):
         raise StoopwatchError("invalid_request", "The agent checkpoint belongs to a different stage or model request")
@@ -286,7 +282,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     history = ModelMessagesTypeAdapter.validate_python(checkpoint["messages"]) if checkpoint else None
     usage_adapter = TypeAdapter(RunUsage)
     usage = usage_adapter.validate_python(checkpoint["raw_usage"]) if checkpoint else RunUsage()
-    model, client, settings = _model(request.model)
+    model, client, settings = await _model(request.model)
     toolsets = _mcp_toolsets(request.mcp_config, request.workspace)
     sources = dict(checkpoint.get("sources", {})) if checkpoint else {}
     skills = SkillRuntime(request.skills)
@@ -326,6 +322,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     channel.send({"type": "activity", "event": "agent_started"})
     try:
         async with contextlib.AsyncExitStack() as stack:
+            await stack.enter_async_context(agent)
             stack.enter_context(agent.parallel_tool_call_execution_mode("sequential"))
             run = await stack.enter_async_context(agent.iter(
                 None if history else request.prompt, message_history=history,
@@ -339,19 +336,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
                     phase = "model_inflight"
                 elif Agent.is_call_tools_node(node):
                     response = node.model_response
-                    reason = (response.provider_details or {}).get("finish_reason", response.finish_reason)
-                    if reason not in {"stop", "tool_calls", "function_call", "end_turn", "stop_sequence",
-                                      "completed", "tool_use", "pause_turn"}:
-                        if reason not in {"length", "max_tokens", "max_output_tokens", "sensitive", "content_filter",
-                                  "network_error", "model_context_window_exceeded", "refusal", "failed", "incomplete"}:
-                            reason = "unknown"
-                        kinds = {"length": "model_truncated", "max_tokens": "model_truncated",
-                                 "max_output_tokens": "model_truncated", "refusal": "model_policy_refusal",
-                                 "sensitive": "model_policy_refusal", "content_filter": "model_policy_refusal",
-                                 "model_context_window_exceeded": "model_context_window_exceeded"}
-                        error = StoopwatchError(kinds.get(reason, "model_response_error"), "The model response failed")
-                        error.details = {"finish_reason": reason}
-                        raise error
+                    _check_finish_reason(response)
                     phase = "tools_inflight" if response.tool_calls else "ready"
                 state = {"version": 1, "identity": identity, "phase": phase,
                          "messages": json.loads(ModelMessagesTypeAdapter.dump_json(messages)), "sources": sources,

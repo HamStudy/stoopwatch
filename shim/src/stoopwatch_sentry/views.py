@@ -150,7 +150,7 @@ def build_urlpatterns(host):
             return StreamingHttpResponse(result.content, status=result.status_code, headers=result.headers)
 
     def asset(request, name):
-        if name not in {"page.js", "page.css", "settings.js"}:
+        if name not in {"page.js", "page.css", "settings.js", "settings-model.js", "settings.css"}:
             raise NotFound()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
@@ -159,7 +159,7 @@ def build_urlpatterns(host):
 
     patterns = [re_path(r"^stoopwatch/(?P<organization_id_or_slug>[^/]+)/(?P<issue_id>[0-9]+)/$",
                         host.decorate(Page).as_view(), name="stoopwatch-issue"),
-                re_path(r"^stoopwatch/assets/(?P<name>page\.(?:js|css)|settings\.js)$", asset, name="stoopwatch-asset"),
+                re_path(r"^stoopwatch/assets/(?P<name>page\.(?:js|css)|settings\.(?:js|css)|settings-model\.js)$", asset, name="stoopwatch-asset"),
                 re_path("^" + API_PREFIX + "bridge/$", host.decorate(Bridge).as_view(), name="stoopwatch-bridge"),
                 re_path("^" + API_PREFIX + r"dependencies/(?P<repository_id>[0-9]+)\.git/(?P<route>.+)$",
                         host.decorate(Dependencies).as_view(), name="stoopwatch-dependency")]

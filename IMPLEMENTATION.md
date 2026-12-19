@@ -15,7 +15,9 @@ The external implementation agent owns edits, check execution and publication.
 - **Configuration:** deployment defaults plus organization-scoped PostgreSQL
   profiles and project overrides, current Sentry authorization, revision checks
   and authenticated encryption of write-only model credentials. Shared model
-  option types serve deployment, UI validation and runtime selection.
+  option types and one provider registry serve deployment, provider-aware UI forms,
+  validation and native SDK construction. The CLI and UI share a disposable,
+  billable tool-calling probe; normal configuration validation is nonbillable.
 - **Hunch:** investigation/refinement transitions, evidence collection,
   read-only PydanticAI tool loop, validated public findings and one deterministic
   Markdown renderer. There is no parallel repair or publication implementation.

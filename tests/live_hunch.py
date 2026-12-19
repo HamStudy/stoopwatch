@@ -15,8 +15,9 @@ from pathlib import Path
 
 from stoopwatch.capabilities.hunch.agent import AgentRequest, AgentRunner
 from stoopwatch.capabilities.hunch.report import render_markdown
-from stoopwatch.config import load_settings, resolve_secret
+from stoopwatch.config import load_settings
 from stoopwatch.models import ModelCatalog
+from stoopwatch.providers import resolve_profile_credentials, runtime_model
 from stoopwatch.skills import SkillsResolver, content_hash
 
 
@@ -55,8 +56,7 @@ async def main(args):
             assert len(skills) == 1 and skills[0]["status"] == "ready", skills
             skills[0]["namespace"] = "fixture"
         original = hashlib.sha256(source.read_bytes()).hexdigest()
-        model = {**profile.model_dump(exclude={"api_key"}), **facts,
-                 "api_key": resolve_secret(profile.api_key, base).get_secret_value()}
+        model = runtime_model(profile, resolve_profile_credentials(profile, base), facts)
         result = await AgentRunner().run(AgentRequest(stage="investigate",
             prompt="Investigate the reported failure: discounted_price(100, 20) returns -1900 instead of 80. "
                 "Inspect the source and README, identify the cause with observed evidence citations, "

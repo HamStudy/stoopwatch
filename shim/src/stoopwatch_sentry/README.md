@@ -73,19 +73,31 @@ directly. An existing issue investigation is not required. The page supports:
   project instructions and deployment-defined MCP servers.
 - Selecting linked repositories, with optional per-repository branch and proposed
   verification-command overrides. Repository links remain native Sentry settings.
-- Creating, editing and deleting organization model profiles: compatible provider,
-  model, endpoint, API mode, catalog identifiers or explicit model capacities,
-  per-response output/model-call limits, timeout and advanced PydanticAI settings.
+- Creating, editing and deleting organization model profiles with searchable
+  provider and model selectors. Provider metadata supplies endpoint defaults,
+  supported authentication methods and typed generation controls. The catalog
+  shows tool support and documented context/output capacities; custom endpoints,
+  model IDs and explicit capacities remain available when the catalog is offline.
+  Azure deployment names are separate from the underlying catalog model.
+- Checking configuration without a model request, or explicitly testing a
+  connection and tool calling. The latter asks for billing consent and displays
+  its test-only timeout and model-call budget. Editing and saving never trigger
+  model calls. The diagnostic uses no issue data or repository source.
 
 Native project settings write/admin access controls project changes. Organization
 write/admin access separately controls profile changes; project administrators do
 not automatically gain permission to manage organization credentials. Other
 authorized project readers see read-only controls. Deployment profiles are always
 read-only in this page and cannot be shadowed by organization profile names.
-Model chains and automatic endpoint probes are not exposed.
+Model chains and automatic endpoint probes are not exposed. Provider-specific
+SDK settings not represented by normal controls remain available in advanced
+JSON fields. Subscription-only authentication flows that cannot be configured
+noninteractively are marked unavailable with an explanation.
 
-API keys are write-only: the page shows whether a key exists, never its value or
-secret reference. Leave an existing key blank to retain it. New keys are encrypted
+Credentials are write-only: the page shows which fields have stored values,
+never their values or secret references. Leave an existing field blank to retain
+it, enter a replacement, or explicitly request removal. Switching provider or
+authentication requires fresh credentials. New credentials are encrypted
 by the backend using `STOOPWATCH_SETTINGS_ENCRYPTION_KEY`; that key belongs only in
 the backend deployment, not in Sentry. Without it, the page explains that API-key
 writes are unavailable. Project selection of deployment profiles still works.
@@ -94,7 +106,10 @@ The backend stores settings in PostgreSQL; the shim adds no Sentry migrations.
 Writes use revision checks. A conflict retains the unsaved form and asks you to
 reload saved settings instead of overwriting another administrator's changes.
 New stages use the latest saved settings; an already running stage keeps its
-selected model. Saving a model profile preserves unsaved project-form edits.
+selected model. Saving either form preserves the other form's unsaved edits.
+Switching profiles, reloading and leaving the page protect unsaved changes.
+Stopping the browser's wait for a diagnostic does not guarantee provider
+cancellation; the backend may continue until its displayed time or call limit.
 
 ## Routes and credential boundary
 
@@ -131,6 +146,11 @@ Organization profiles use
 DELETE delete). Browser settings routes require native session authentication,
 and all mutations require the native CSRF token. Caller-supplied scope and
 permission flags are refused; IDs come from the native authorized objects.
+The same organization prefix provides `model-setup/` and `model-catalog/` GET
+routes for provider/model metadata. `model-profiles/validate/` and
+`model-profiles/test/` are explicit POST diagnostics; both require current
+organization write/admin access and session CSRF, and the test requires explicit
+billing consent. The backend reauthorizes the caller before resolving credentials.
 
 The backend rechecks current privileges through service-only `settings/bridge/`
 routes under the project and organization prefixes. Both require a signed human
@@ -175,7 +195,10 @@ Node is a development-test tool only; the deployed service and shim do not need 
 separate organization/project privileges, signed read/write authorization
 callbacks, immutable route scope, conflicts and safe errors. Host-policy tests
 exercise the production access checks with explicit native identity boundaries.
-`node --test tests/test_settings_page.mjs` covers profile/project selection,
-write-only key retention, missing encryption configuration, safe rendering,
-permission states and preservation of unsaved edits. These checks do not replace
+`node --test tests/test_settings_page.mjs` covers provider search and custom models,
+Azure deployment/catalog mapping, credential retention/removal and auth changes,
+typed validation, conflict handling, diagnostic consent, permission states and
+independent project/profile drafts. `tests/settings_preview.py` serves an isolated
+localhost fixture with synthetic metadata, credentials and diagnostic results
+for browser checks; it never calls a real provider. These checks do not replace
 the installed-Sentry acceptance check described above.

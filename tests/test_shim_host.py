@@ -134,3 +134,20 @@ def test_issue_permalink_survives_missing_native_details(monkeypatch):
     assert SentryHost.__new__(SentryHost).evidence(group, "issue") == {
         "issue_url": "https://sentry.test/organizations/actual-org/issues/12/",
         "organization_slug": "actual-org", "details_available": False}
+
+
+def test_probe_proxy_uses_explicit_budget_while_regular_requests_keep_deployment_timeout(monkeypatch):
+    calls = []
+    module(monkeypatch, "sentry.net.http", connection_from_url=lambda url: object())
+    def signed_request(connection, path, **kwargs):
+        calls.append((path, kwargs))
+        return SimpleNamespace(status=200, json=lambda: {"status": "passed"})
+    module(monkeypatch, "sentry.seer.signed_seer_api", make_signed_seer_api_request=signed_request)
+    host = SentryHost.__new__(SentryHost)
+    with override_settings(STOOPWATCH_URL="http://backend:8090", STOOPWATCH_TIMEOUT=30):
+        host.proxy_settings("profile_test", {"name": "team"}, timeout=100)
+        host.proxy_settings("profiles_read", {"organization_id": 11})
+    assert calls[0][0] == "/api/settings/profile_test"
+    assert calls[0][1]["timeout"] == 100
+    assert calls[1][1]["timeout"] == 30
+    assert calls[0][1]["retries"] == 0

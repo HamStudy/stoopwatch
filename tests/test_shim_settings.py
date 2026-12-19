@@ -19,6 +19,10 @@ ORG = 4512603652161536
 PAGE = f"/stoopwatch/{ORG}/projects/4/settings/"
 PROJECT = f"/api/0/projects/{ORG}/4/stoopwatch/settings/"
 PROFILES = f"/api/0/organizations/{ORG}/stoopwatch/model-profiles/"
+SETUP = f"/api/0/organizations/{ORG}/stoopwatch/model-setup/"
+CATALOG = f"/api/0/organizations/{ORG}/stoopwatch/model-catalog/"
+VALIDATE = PROFILES + "validate/"
+TEST = PROFILES + "test/"
 ORG_BRIDGE = f"/api/0/organizations/{ORG}/stoopwatch/settings/bridge/"
 
 
@@ -80,6 +84,7 @@ class Host:
         self.project = SimpleNamespace(id=4, slug='project<script>', organization=self.organization, organization_id=ORG)
         self.read = self.project_write = self.organization_write = self.ai = True
         self.calls = []
+        self.timeouts = []
         self.backend = {"settings": {}, "profiles": [], "revision": 3}
         self.status = 200
 
@@ -97,8 +102,9 @@ class Host:
     def can_manage_profiles(self, request):
         return self.organization_write
 
-    def proxy_settings(self, action, payload):
+    def proxy_settings(self, action, payload, *, timeout=None):
         self.calls.append((action, payload))
+        self.timeouts.append(timeout)
         return self.backend, self.status
 
 
@@ -141,6 +147,8 @@ def test_settings_page_is_available_without_a_run_and_escapes_names():
     (PROJECT, {"expected_revision": 3, "settings": {"enabled": True}}, "post"),
     (PROFILES, {"name": "team", "expected_revision": 0, "profile": {}, "api_key": "private-key"}, "post"),
     (PROFILES, {"name": "team", "expected_revision": 1}, "delete"),
+    (VALIDATE, {"name": "team", "expected_revision": 0, "profile": {}}, "post"),
+    (TEST, {"name": "team", "expected_revision": 0, "confirm_billable": True, "timeout_seconds": 60}, "post"),
 ])
 def test_every_browser_settings_write_requires_session_csrf(route, data, method):
     client, token = browser()
@@ -217,3 +225,65 @@ def test_revision_conflicts_and_safe_failures_are_preserved_without_secret_loggi
     assert b"private-key" not in response.content
     assert "private-key" not in caplog.text
     assert "shim_operation_failed" in caplog.text
+
+
+def test_setup_catalog_and_diagnostics_bind_native_organization_and_permissions():
+    client, token = browser()
+    assert client.get(SETUP).status_code == 200
+    assert host.calls[-1] == ("setup_read", {"organization_id": ORG})
+    assert client.get(CATALOG, {"provider": "azure", "catalog_provider": "openai", "query": "model"}).status_code == 200
+    assert host.calls[-1] == ("catalog_read", {"organization_id": ORG, "provider": "azure", "catalog_provider": "openai", "query": "model"})
+    assert client.get(CATALOG, {"provider": "openai", "organization_id": "99"}).status_code == 400
+    assert client.get(CATALOG).status_code == 400
+    assert client.get(CATALOG, {"provider": "azure", "refresh": "true"}).status_code == 200
+    assert host.calls[-1][1]["refresh"] is True
+    assert client.get(CATALOG, {"provider": "azure", "refresh": "yes"}).status_code == 400
+    assert client.get(SETUP.replace(str(ORG), "99")).status_code == 404
+    host.organization_write = False
+    for route in (VALIDATE, TEST):
+        assert mutate(client, token, route, {"name": "team", "expected_revision": 3, "confirm_billable": True}).status_code == 403
+    assert client.get(SETUP).status_code == 200
+    host.ai = False
+    assert client.get(SETUP).status_code == 403
+    assert client.get(CATALOG, {"provider": "openai"}).status_code == 403
+
+
+def test_probe_budget_has_transport_cleanup_margin_and_requires_explicit_consent():
+    client, token = browser()
+    body = {"name": "team", "expected_revision": 3, "confirm_billable": True, "timeout_seconds": 90, "max_iterations": 4}
+    response = mutate(client, token, TEST, body)
+    assert response.status_code == 200
+    assert host.calls[-1] == ("profile_test", {**body, "organization_id": ORG})
+    assert host.timeouts[-1] == 100
+    for value in (0, -1, "90", True, float("inf")):
+        assert mutate(client, token, TEST, {**body, "timeout_seconds": value}).status_code == 400
+    for value in (False, "true", None):
+        assert mutate(client, token, TEST, {**body, "confirm_billable": value}).status_code == 400
+    assert mutate(client, token, TEST, {**body, "organization_id": 1}).status_code == 400
+    assert mutate(client, token, TEST, {key: value for key, value in body.items() if key != "timeout_seconds"}).status_code == 400
+    assert len(host.calls) == 1
+
+
+def test_credentials_and_inline_diagnostics_pass_through_without_logging_or_scope_injection(caplog):
+    client, token = browser()
+    body = {"name": "team", "expected_revision": 3, "profile": {"provider": "bedrock"},
+            "credentials": {"aws_access_key_id": "test-private-value", "aws_secret_access_key": "test-private-secret"},
+            "clear_credentials": ["aws_session_token"]}
+    for route, action in ((PROFILES, "profile_save"), (VALIDATE, "profile_validate")):
+        assert mutate(client, token, route, body).status_code == 200
+        assert host.calls[-1] == (action, {**body, "organization_id": ORG})
+    host.backend = {"error": "invalid_request", "message": "Review provider settings", "field_errors": {"profile.model": "A model is required"}}
+    host.status = 400
+    response = mutate(client, token, VALIDATE, body)
+    assert response.json() == host.backend
+    assert response["Cache-Control"] == "private, no-store"
+    assert "test-private" not in caplog.text
+
+
+def test_page_substitutes_setup_endpoints_and_module_assets():
+    client, _ = browser()
+    page = client.get(PAGE).content.decode()
+    for endpoint in (SETUP, CATALOG, VALIDATE, TEST):
+        assert endpoint in page
+    assert "@@" not in page
+    assert 'type="module"' in page

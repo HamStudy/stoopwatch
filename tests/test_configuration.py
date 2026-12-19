@@ -11,7 +11,6 @@ import pytest
 from asgi_lifespan import LifespanManager
 from cryptography.fernet import Fernet
 from database_fixtures import database as database
-from pydantic import SecretStr
 from test_contracts import PRINCIPAL, SCOPE, SECRET, configuration
 
 from stoopwatch.activity import Activity
@@ -56,7 +55,7 @@ async def create_profile(service, name="custom", key="private-test-model-key", *
 async def test_fallback_then_enable_new_project_and_cross_pod_edits(backend):
     initial = await dispatch(backend, "project_read", project_id=SCOPE.project_id)
     assert initial["source"] == "deployment" and initial["revision"] == 0
-    assert '"api_key"' not in json.dumps(initial)
+    assert '"api_key":' not in json.dumps(initial)
     assert '"kind": "env"' not in json.dumps(initial)
     new = await dispatch(backend, "project_read", project_id=999)
     assert new["source"] == "unconfigured" and not new["settings"]["enabled"]
@@ -84,17 +83,17 @@ async def test_fallback_then_enable_new_project_and_cross_pod_edits(backend):
 async def test_keys_are_write_only_encrypted_identity_bound_and_blank_preserves(backend):
     saved = await create_profile(backend)
     text = json.dumps(saved)
-    assert "private-test-model-key" not in text and "encrypted" not in text and '"api_key"' not in text
+    assert "private-test-model-key" not in text and "encrypted" not in text and '"api_key":' not in text
     assert saved["profile"]["api_key_configured"]
     async with backend.store.configuration.session(SCOPE.organization_id) as session:
         row = await session.profile("custom")
     assert "private-test-model-key" not in row["encrypted_api_key"]
     options, key = await backend.configuration.model(SCOPE.organization_id, "custom")
-    assert isinstance(options, ModelOptions) and key.get_secret_value() == "private-test-model-key"
+    assert isinstance(options, ModelOptions) and key["api_key"] == "private-test-model-key"
     await dispatch(backend, "profile_save", name="custom", expected_revision=1,
                    profile={**MODEL, "model": "changed"}, api_key="  ")
     options, key = await backend.configuration.model(SCOPE.organization_id, "custom")
-    assert options.model == "changed" and key.get_secret_value() == "private-test-model-key"
+    assert options.model == "changed" and key["api_key"] == "private-test-model-key"
     cipher = backend.configuration.cipher
     for org, name in ((42, "custom"), (41, "different")):
         with pytest.raises(StoopwatchError, match="could not be decrypted"):
@@ -104,7 +103,7 @@ async def test_keys_are_write_only_encrypted_identity_bound_and_blank_preserves(
     isolated = await backend.configuration.handle("profiles_read", REQUESTS["profiles_read"](organization_id=42),
         PRINCIPAL.model_copy(update={"organization_id": 42}), backend.bridge)
     assert all(profile["name"] != "custom" for profile in isolated["profiles"])
-    with pytest.raises(StoopwatchError, match="requires an API key"):
+    with pytest.raises(StoopwatchError, match="requires attention"):
         await create_profile(backend, "blank", key="")
 
 
@@ -151,7 +150,7 @@ async def test_profile_recreation_does_not_accept_stale_editor_revision(backend)
         await dispatch(backend, "profile_save", name="custom", expected_revision=revision, profile=MODEL,
                        api_key="stale-editor-key")
     _, key = await backend.configuration.model(SCOPE.organization_id, "custom")
-    assert key.get_secret_value() == "replacement-key"
+    assert key["api_key"] == "replacement-key"
 
 
 async def test_missing_encryption_allows_project_choices_but_refuses_new_credentials(backend, monkeypatch):
@@ -225,7 +224,7 @@ def test_wrong_encryption_key_is_safe(monkeypatch):
     settings = configuration()
     monkeypatch.setenv("STOOPWATCH_SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
     cipher = SettingsCipher(settings)
-    encrypted = cipher.encrypt(41, "custom", SecretStr("private-test-model-key"))
+    encrypted = cipher.encrypt(41, "custom", {"api_key": "private-test-model-key"})
     monkeypatch.setenv("STOOPWATCH_SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
     with pytest.raises(StoopwatchError, match="could not be decrypted"):
         SettingsCipher(settings).decrypt(41, "custom", encrypted)
@@ -257,7 +256,7 @@ async def test_queued_stage_uses_current_profile_and_disable_fences_its_checkpoi
         async def run(self, request, *, on_checkpoint, on_activity):
             observed.append(request)
             assert request.model["model"] == "selected-after-queue"
-            assert request.model["api_key"] == "private-test-model-key"
+            assert request.model["credentials"]["api_key"] == "private-test-model-key"
             assert request.model["max_output_tokens"] == 12000
             assert "Investigate retry timing first." in request.prompt
             await dispatch(backend, "project_save", project_id=SCOPE.project_id, expected_revision=1,

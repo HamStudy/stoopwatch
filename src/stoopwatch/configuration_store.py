@@ -14,10 +14,13 @@ CREATE TABLE IF NOT EXISTS stoopwatch.model_profiles (
     revision bigint NOT NULL CHECK (revision > 0),
     profile jsonb NOT NULL,
     encrypted_api_key text NOT NULL,
+    credential_fields jsonb NOT NULL DEFAULT '["api_key"]'::jsonb,
     updated_by bigint NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization_id, name)
 );
+ALTER TABLE stoopwatch.model_profiles ADD COLUMN IF NOT EXISTS credential_fields
+    jsonb NOT NULL DEFAULT '["api_key"]'::jsonb;
 CREATE TABLE IF NOT EXISTS stoopwatch.project_settings (
     organization_id bigint NOT NULL,
     project_id bigint NOT NULL,
@@ -83,15 +86,16 @@ class ConfigurationSession:
                 updated_by=EXCLUDED.updated_by, updated_at=clock_timestamp()
             """, (self.organization_id, project_id, Jsonb(settings), revision, user_id))
 
-    async def save_profile(self, name, profile, encrypted_api_key, user_id):
+    async def save_profile(self, name, profile, encrypted_api_key, user_id, *, credential_fields):
         await self.connection.execute("""
             INSERT INTO stoopwatch.model_profiles
-                (organization_id,name,profile,encrypted_api_key,revision,updated_by)
-                VALUES (%s,%s,%s,%s,nextval('stoopwatch.model_profile_revision'),%s)
+                (organization_id,name,profile,encrypted_api_key,credential_fields,revision,updated_by)
+                VALUES (%s,%s,%s,%s,%s,nextval('stoopwatch.model_profile_revision'),%s)
             ON CONFLICT (organization_id,name) DO UPDATE SET
                 profile=EXCLUDED.profile, encrypted_api_key=EXCLUDED.encrypted_api_key,
+                credential_fields=EXCLUDED.credential_fields,
                 revision=EXCLUDED.revision, updated_by=EXCLUDED.updated_by, updated_at=clock_timestamp()
-            """, (self.organization_id, name, Jsonb(profile), encrypted_api_key, user_id))
+            """, (self.organization_id, name, Jsonb(profile), encrypted_api_key, Jsonb(credential_fields), user_id))
 
     async def delete_profile(self, name):
         await self.connection.execute("DELETE FROM stoopwatch.model_profiles WHERE organization_id=%s AND name=%s",

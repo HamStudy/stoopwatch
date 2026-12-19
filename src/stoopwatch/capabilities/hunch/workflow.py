@@ -17,8 +17,8 @@ from stoopwatch.config import RepositoryPolicy, resolve_secret
 from stoopwatch.configuration import Configuration
 from stoopwatch.domain import StoopwatchError
 from stoopwatch.git_broker import GitBroker
-from stoopwatch.models import ModelCatalog
 from stoopwatch.policy import enabled_repositories
+from stoopwatch.providers import runtime_model
 from stoopwatch.scm import ScmClient
 from stoopwatch.skills import SkillsResolver, validate_skill_packages
 from stoopwatch.workspace import Workspace, archive_io, relative_path, restore_tree, snapshot_tree
@@ -36,8 +36,8 @@ class Workflow:
                  runner=None, broker_factory=GitBroker, catalog=None, configuration=None):
         self.settings, self.store, self.bridge, self.signer, self.activity = settings, store, bridge, signer, activity
         self.secret_base, self.runner, self.broker_factory = secret_base, runner or AgentRunner(), broker_factory
-        self.catalog = catalog or ModelCatalog(settings.catalog_url, settings.catalog_file)
-        self.configuration = configuration or Configuration(settings, store, secret_base=secret_base)
+        self.configuration = configuration or Configuration(settings, store, secret_base=secret_base, catalog=catalog)
+        self.catalog = catalog or self.configuration.catalog
 
     async def run(self, job) -> tuple[dict, dict[str, str]]:
         if job.capability != "hunch" or job.stage not in STAGE_TASKS:
@@ -137,7 +137,7 @@ class Workflow:
             (evidence_dir / "unavailable-repositories.json").write_text(json.dumps(warnings))
             profile_name = policy.stage_profiles.get(job.stage, policy.profile)
             try:
-                profile, api_key = await self.configuration.model(job.scope.organization_id, profile_name)
+                profile, credentials = await self.configuration.model(job.scope.organization_id, profile_name)
                 facts = await self.catalog.resolve(profile)
             except Exception as error:
                 self.activity.failure("model_admission_failed", error, **scope_fields(job), profile=profile_name)
@@ -145,7 +145,7 @@ class Workflow:
             self.activity.emit("model_selected", **scope_fields(job), profile=profile_name,
                 context_window=facts["context_window"], output_limit=facts["output_limit"],
                 max_output_tokens=facts["max_output_tokens"])
-            model = {**profile.model_dump(), **facts, "api_key": api_key.get_secret_value()}
+            model = runtime_model(profile, credentials, facts)
             repositories = [{**identities[identifier].identity,
                 "url": identities[identifier].git_url, "branch": workspace.branch,
                 "commit": workspace.base_commit,

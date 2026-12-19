@@ -90,10 +90,10 @@ class SentryHost:
     def proxy(self, action, payload):
         return self._proxy(f"/api/runs/{action}", action, payload)
 
-    def proxy_settings(self, action, payload):
-        return self._proxy(f"/api/settings/{action}", action, payload)
+    def proxy_settings(self, action, payload, *, timeout=None):
+        return self._proxy(f"/api/settings/{action}", action, payload, timeout=timeout)
 
-    def _proxy(self, path, action, payload):
+    def _proxy(self, path, action, payload, *, timeout=None):
         from sentry.net.http import connection_from_url
         from sentry.seer.signed_seer_api import make_signed_seer_api_request
 
@@ -105,7 +105,7 @@ class SentryHost:
         try:
             response = make_signed_seer_api_request(
                 connection_from_url(url), path, body=json_bytes(payload), retries=0,
-                timeout=getattr(settings, "STOOPWATCH_TIMEOUT", 30),
+                timeout=timeout if timeout is not None else getattr(settings, "STOOPWATCH_TIMEOUT", 30),
             )
             body = response.json()
             if not isinstance(body, dict):

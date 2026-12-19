@@ -41,8 +41,9 @@ existing authentication, repository associations and integration credentials.
 Open **`/stoopwatch/<organization-id-or-slug>/<issue-id>/`** on your Sentry host.
 This page provides Investigate, Refine brief, Download, Cancel, Refresh, project
 repository links and **Hunch settings**. The settings page selects models per
-project and stage, manages organization model profiles and endpoints, and edits
-project instructions and MCP selections. See the [configuration guide](docs/configuration.md).
+project and stage, manages organization model profiles and encrypted credentials, and edits
+project instructions and MCP selections. Provider-aware forms, a searchable model
+catalog and an explicit live tool test guide model setup. See the [configuration guide](docs/configuration.md).
 It does not ungate or rename Sentry's native Autofix sidebar.
 No automatic navigation link is injected into Sentry's frontend.
 
@@ -62,7 +63,7 @@ control operations during large transfers.
 | --- | --- |
 | Existing Sentry plus the shim wheel | Authentication, issue data and shared GitLab/GitHub integration access |
 | PostgreSQL with persistent storage and backups | Durable runs, command queue, brief artifacts and workspace checkpoints |
-| Tool-capable OpenAI- or Anthropic-compatible endpoint | Hunch's investigation loop and structured report output |
+| Tool-capable model through a supported PydanticAI provider | Hunch's investigation loop and structured report output |
 | Python 3.13–3.14, Git and ICU in the image | Runtime, recursive source checkout and legacy skills-lock hash verification |
 | Writable `work_root` on storage with enough free space | Clones, archive transfers, Git spools and agent temporary files; `/tmp/stoopwatch` by default |
 | Your selected MCP executables and dependencies | Optional tools, installed in the same image or reached over HTTP |
@@ -115,7 +116,7 @@ The [example configuration](config.example.json) references:
 | `SCM_RPC_SHARED_SECRET` | Native SCM RPC secret shared with Sentry |
 | `STOOPWATCH_GIT_PRIVATE_KEY` | Ed25519 PKCS#8 PEM; configure its public key in Sentry |
 | `ZAI_API_KEY` | Z.ai **Coding Plan** account key |
-| `STOOPWATCH_SETTINGS_ENCRYPTION_KEY` | Optional Fernet key, required to save API keys through the UI; shared by all backend pods |
+| `STOOPWATCH_SETTINGS_ENCRYPTION_KEY` | Optional Fernet key, required to save model credentials through the UI; shared by all backend pods |
 
 Deployment-defined profiles remain read-only in the UI. To manage profiles and
 project choices entirely there, start with `"profiles": {}` and `"projects": []`,
@@ -123,11 +124,20 @@ provide the settings encryption key, then open **Hunch settings**. Infrastructur
 signing keys and available MCP server definitions remain deployment configuration.
 
 The example uses `https://api.z.ai/api/coding/paas/v4` with `glm-5.3-flash`.
-Profiles support `provider: "openai"` or `"anthropic"`; OpenAI additionally selects
-`api_mode: "chat"` or `"responses"`. Each profile has its own endpoint and key.
-`settings` passes PydanticAI model settings; `sdk_profile` supplies provider wire
-compatibility overrides. Endpoint compatibility is established by the probe and
-investigation tests, not by the provider's name alone.
+Provider profiles use PydanticAI's native integrations, including OpenAI,
+Anthropic, Google/Vertex, Bedrock, Groq, Mistral, Cohere, Hugging Face, OpenRouter
+and xAI, plus named compatible services and custom OpenAI-compatible endpoints.
+The UI exposes provider-specific credentials and options, catalog search, common
+generation controls and a billable tool test. Interactive subscription login is
+not implemented; unavailable choices are labeled. See the
+[provider and credential guide](docs/configuration.md).
+
+Each profile has its own model, connection settings and credentials. Deployment
+profiles can use a `credentials` object mapping field names to secret references;
+legacy `api_key` references remain supported. `settings` passes PydanticAI model
+settings; `sdk_profile` supplies wire compatibility overrides. OpenAI profiles can
+select `api_mode: "chat"` or `"responses"`. Endpoint compatibility is established
+by the probe and investigation tests, not by the provider's name alone.
 
 Model context/output capacities come from `catalog_provider` / `catalog_model`,
 an offline `catalog_file`, or explicit `context_window` / `output_limit`.

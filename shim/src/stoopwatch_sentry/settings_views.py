@@ -1,5 +1,7 @@
 """Session-authenticated settings and service-only, current-permission callbacks."""
 
+import math
+
 from django.conf import settings
 from django.urls import re_path
 from rest_framework.exceptions import ParseError
@@ -45,6 +47,10 @@ def build_settings_urlpatterns(host):
                 "@@ORGANIZATION@@": getattr(project.organization, "slug", project.organization_id),
                 "@@API@@": f"/api/0/projects/{project.organization_id}/{project.id}/stoopwatch/settings/",
                 "@@PROFILES@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/",
+                "@@SETUP@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-setup/",
+                "@@CATALOG@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-catalog/",
+                "@@VALIDATE@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/validate/",
+                "@@TEST@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/test/",
             })
 
     class ProfileVisibility(BasePermission):
@@ -85,7 +91,7 @@ def build_settings_urlpatterns(host):
             return self.forward(request, organization, "profiles_read", {})
 
         def post(self, request, organization):
-            payload = settings_payload(request.data, {"name", "expected_revision", "profile", "api_key"})
+            payload = settings_payload(request.data, profile_fields)
             return self.forward(request, organization, "profile_save", payload)
 
         def delete(self, request, organization):
@@ -96,6 +102,51 @@ def build_settings_urlpatterns(host):
             host.authorize_organization_settings(request, organization, write=action != "profiles_read")
             body, status = host.proxy_settings(action, {**payload, "organization_id": organization.id})
             return private_response(body, status)
+
+    profile_fields = {"name", "expected_revision", "profile", "api_key", "credentials", "clear_credentials"}
+
+    class Setup(OrganizationBase):
+        def get(self, request, organization):
+            host.authorize_organization_settings(request, organization)
+            body, status = host.proxy_settings("setup_read", {"organization_id": organization.id})
+            return private_response(body, status)
+
+    class Catalog(OrganizationBase):
+        def get(self, request, organization):
+            host.authorize_organization_settings(request, organization)
+            payload = settings_payload(dict(request.query_params.items()), {"provider", "query", "catalog_provider", "refresh"})
+            if "refresh" in payload:
+                if payload["refresh"] not in {"true", "false"}:
+                    raise ParseError("refresh must be true or false")
+                payload["refresh"] = payload["refresh"] == "true"
+            if not payload.get("provider"):
+                raise ParseError("A provider is required")
+            body, status = host.proxy_settings("catalog_read", {**payload, "organization_id": organization.id})
+            return private_response(body, status)
+
+    class ValidateProfile(OrganizationBase):
+        action = "profile_validate"
+        allowed = profile_fields
+
+        def post(self, request, organization):
+            host.authorize_organization_settings(request, organization, write=True)
+            payload = settings_payload(request.data, self.allowed)
+            timeout = None
+            if self.action == "profile_test":
+                seconds = payload.get("timeout_seconds")
+                if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+                    raise ParseError("timeout_seconds must be a positive finite number")
+                if payload.get("confirm_billable") is not True:
+                    raise ParseError("Confirm the billable model test before continuing")
+                # The backend bounds the whole probe and needs time to reap its worker.
+                timeout = seconds + 10
+            arguments = {"timeout": timeout} if timeout is not None else {}
+            body, status = host.proxy_settings(self.action, {**payload, "organization_id": organization.id}, **arguments)
+            return private_response(body, status)
+
+    class TestProfile(ValidateProfile):
+        action = "profile_test"
+        allowed = profile_fields | {"confirm_billable", "timeout_seconds", "max_iterations"}
 
     # The callback uses POST as transport even for a read. Native endpoint object
     # checks establish read access first; the body-requested write is then checked
@@ -133,6 +184,12 @@ def build_settings_urlpatterns(host):
         re_path("^" + project + "$", host.decorate(ProjectSettings).as_view(), name="stoopwatch-settings"),
         re_path("^" + project + "bridge/$", host.decorate(ProjectBridge).as_view(), name="stoopwatch-settings-bridge"),
         re_path("^" + organization + "model-profiles/$", host.decorate(Profiles).as_view(), name="stoopwatch-profiles"),
+        re_path("^" + organization + "model-setup/$", host.decorate(Setup).as_view(), name="stoopwatch-model-setup"),
+        re_path("^" + organization + "model-catalog/$", host.decorate(Catalog).as_view(), name="stoopwatch-model-catalog"),
+        re_path("^" + organization + "model-profiles/validate/$", host.decorate(ValidateProfile).as_view(),
+                name="stoopwatch-profile-validate"),
+        re_path("^" + organization + "model-profiles/test/$", host.decorate(TestProfile).as_view(),
+                name="stoopwatch-profile-test"),
         re_path("^" + organization + "settings/bridge/$", host.decorate(OrganizationBridge).as_view(),
                 name="stoopwatch-organization-settings-bridge"),
     ]

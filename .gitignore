@@ -11,3 +11,5 @@ config.local.json
 secrets/
 *.log
 .DS_Store
+output/playwright/
+.playwright-cli/

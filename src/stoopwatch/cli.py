@@ -3,20 +3,39 @@
 import argparse
 import asyncio
 import json
-import shutil
-import tempfile
+import math
 from pathlib import Path
-from uuid import uuid4
 
 from pydantic import ValidationError
 
 from .activity import Activity
-from .capabilities.hunch.agent import AgentRequest, AgentRunner
 from .config import load_settings, resolve_secret
 from .configuration import SettingsCipher
 from .domain import Actor, Principal, Scope, StoopwatchError
 from .models import ModelCatalog
+from .probing import PROBE_MAX_ITERATIONS, PROBE_TIMEOUT_SECONDS, probe_model_profile
+from .providers import resolve_profile_credentials
 from .server import Services, create_app
+
+
+def positive_float(value: str) -> float:
+    try:
+        parsed = float(value)
+        if not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError
+        return parsed
+    except ValueError:
+        raise argparse.ArgumentTypeError("Enter a finite positive number") from None
+
+
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+        if parsed <= 0:
+            raise ValueError
+        return parsed
+    except ValueError:
+        raise argparse.ArgumentTypeError("Enter a positive integer") from None
 
 
 def parser() -> argparse.ArgumentParser:
@@ -27,6 +46,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("check-config", help="Validate configuration, credentials and model metadata")
     probe = commands.add_parser("probe-model", help="Perform a live tool-calling probe against a configured model")
     probe.add_argument("--profile", required=True)
+    probe.add_argument("--timeout-seconds", type=positive_float,
+        help=f"Diagnostic deadline; defaults to the profile timeout or {PROBE_TIMEOUT_SECONDS} seconds")
+    probe.add_argument("--max-iterations", type=positive_int,
+        help=f"Diagnostic model-request limit; defaults to the profile limit or {PROBE_MAX_ITERATIONS}")
     for name in ("inspect", "export"):
         command = commands.add_parser(name, help="Inspect a run" if name == "inspect" else "Export its latest completed Markdown brief")
         command.add_argument("--organization", type=int, required=True)
@@ -39,33 +62,24 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-async def probe_model(settings, base, profile_name: str) -> dict:
+async def probe_model(settings, base, profile_name: str, *, timeout_seconds: float | None = None,
+                      max_iterations: int | None = None) -> dict:
     if profile_name not in settings.profiles:
         raise StoopwatchError("configuration", "Unknown deployment model profile; probe-model uses deployment configuration")
     profile = settings.profiles[profile_name]
     facts = await ModelCatalog(settings.catalog_url, settings.catalog_file).resolve(profile)
-    settings.work_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root = Path(tempfile.mkdtemp(prefix="model-probe-", dir=settings.work_root))
-    try:
-        (root / "workspace").mkdir(mode=0o700)
-        nonce = uuid4().hex
-        (root / "workspace/probe.txt").write_text(nonce)
-        model = {**profile.model_dump(exclude={"api_key"}), **facts,
-                 "api_key": resolve_secret(profile.api_key, base).get_secret_value()}
-        result = await AgentRunner().run(AgentRequest(stage="probe",
-            prompt="Call read_source to read probe.txt. Then return the exact text from that file as your final result.",
-            workspace=root / "workspace", state_dir=root / "state", model=model,
-            max_iterations=profile.max_iterations, timeout_seconds=profile.timeout_seconds))
-        if result.usage["tool_calls"] < 1 or nonce not in result.summary:
-            raise StoopwatchError("model_admission", "The endpoint did not complete a verified tool-calling round trip")
-        return {"status": "admitted", "profile": profile_name, "model": facts, "usage": result.usage}
-    finally:
-        await asyncio.to_thread(shutil.rmtree, root, True)
+    timeout = timeout_seconds if timeout_seconds is not None else profile.timeout_seconds or PROBE_TIMEOUT_SECONDS
+    iterations = max_iterations if max_iterations is not None else profile.max_iterations or PROBE_MAX_ITERATIONS
+    result = await probe_model_profile(profile, resolve_profile_credentials(profile, base), facts, settings.work_root,
+                                       timeout_seconds=timeout, max_iterations=iterations)
+    return {**result, "profile": profile_name, "model": facts,
+            "diagnostic_limits": {"timeout_seconds": timeout, "max_iterations": iterations}}
 
 
 async def operator(args, settings, base):
     if args.operation == "probe-model":
-        return await probe_model(settings, base, args.profile)
+        return await probe_model(settings, base, args.profile, timeout_seconds=args.timeout_seconds,
+                                 max_iterations=args.max_iterations)
     if args.operation == "check-config":
         # Resolve every selected dependency without printing its value.
         resolve_secret(settings.database, base)
@@ -81,7 +95,7 @@ async def operator(args, settings, base):
         catalog = ModelCatalog(settings.catalog_url, settings.catalog_file)
         facts = {}
         for name, profile in settings.profiles.items():
-            resolve_secret(profile.api_key, base)
+            resolve_profile_credentials(profile, base)
             facts[name] = await catalog.resolve(profile)
         return {"status": "valid", "profiles": facts}
     scope = Scope(organization_id=args.organization, project_id=args.project, group_id=args.group)

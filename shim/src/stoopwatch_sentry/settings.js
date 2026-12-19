@@ -1,193 +1,462 @@
-"use strict";
-const app = document.getElementById("settings-app");
-const element = id => document.getElementById(id);
-const state = {configuration: null, profiles: [], selected: null, busy: false};
-const modelFields = {
-  provider: "provider", model: "model", base_url: "base-url", api_mode: "api-mode",
-  catalog_provider: "catalog-provider", catalog_model: "catalog-model",
-  context_window: "context-window", output_limit: "output-limit", max_output_tokens: "max-output-tokens",
-  max_iterations: "max-iterations", timeout_seconds: "timeout-seconds", output_validation_retries: "output-validation-retries"
-};
-const numericFields = new Set(["context_window", "output_limit", "max_output_tokens", "max_iterations", "timeout_seconds", "output_validation_retries"]);
+import {ProfileDraft, ProjectDraft, SettingsApi, FormError, matching, fieldId, jsonObject, present, probePayload} from "./settings-model.js";
 
-async function request(url, method = "GET", body) {
-  const response = await fetch(url, {method, credentials: "same-origin", headers: {
-    "Accept": "application/json", ...(body === undefined ? {} : {"Content-Type": "application/json", "X-CSRFToken": app.dataset.csrf})
-  }, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
-  let result;
-  try { result = await response.json(); } catch { throw new Error("The service returned an invalid response. Inspect the service logs."); }
-  if (!response.ok) {
-    if (response.status === 409) throw new Error("These settings changed elsewhere. Reload saved settings before trying again; your current form has been kept.");
-    if (response.status === 403) throw new Error("Your current Sentry permissions do not allow this operation. Reload settings to refresh access.");
-    throw new Error(result.message || result.detail || result.error || `Request failed (${response.status}).`);
+const scalarFields = {model: "model", base_url: "base-url", api_mode: "api-mode", auth_mode: "auth-mode",
+  catalog_provider: "catalog-provider-override", catalog_model: "catalog-model", context_window: "context-window",
+  output_limit: "output-limit", max_output_tokens: "max-output-tokens", max_iterations: "max-iterations",
+  timeout_seconds: "timeout-seconds", output_validation_retries: "output-validation-retries"};
+const numeric = new Set(["context_window", "output_limit", "max_output_tokens", "max_iterations", "timeout_seconds", "output_validation_retries"]);
+const displayTokens = value => present(value) ? `${Number(value).toLocaleString()} tokens` : "Not published";
+
+export class SettingsPage {
+  constructor(app, {document: doc = document, window: win = window, fetcher = globalThis.fetch} = {}) {
+    this.app = app; this.doc = doc; this.win = win; this.api = new SettingsApi(app.dataset.csrf, fetcher);
+    this.configuration = null; this.setup = null; this.profiles = []; this.draft = null; this.project = null;
+    this.busy = false; this.catalog = null; this.catalogBusy = false; this.catalogSequence = 0; this.custom = false;
+    this.invalidModelJSON = false; this.invalidProjectJSON = false; this.activeProbe = null;
+    this.on = (id, event, handler) => this.el(id).addEventListener(event, handler);
+    this.bind();
   }
-  return result;
-}
-
-function option(select, value, label) {
-  const node = document.createElement("option"); node.value = value; node.textContent = label; select.append(node);
-}
-
-function modelOptions(select, selected, empty) {
-  select.replaceChildren(); option(select, "", empty);
-  for (const profile of state.profiles) option(select, profile.name, `${profile.name} (${profile.source === "deployment" ? "deployment" : "organization"})`);
-  if (selected && !state.profiles.some(profile => profile.name === selected)) option(select, selected, `${selected} (unavailable)`);
-  select.value = selected || "";
-}
-
-function updatePermissions() {
-  const config = state.configuration;
-  const writable = config?.can_edit_project === true;
-  const manages = config?.can_manage_profiles === true;
-  const deployment = state.selected?.source === "deployment";
-  element("project-fields").disabled = state.busy || !writable;
-  element("model-fields").disabled = state.busy || !manages || deployment || !config;
-  element("profile-editor-select").disabled = state.busy || !config;
-  element("reload").disabled = state.busy;
-  element("model-name").readOnly = !!state.selected;
-  element("api-key").disabled = !config?.encryption_available;
-  element("save-model").disabled = !state.selected && !config?.encryption_available;
-  element("delete-model").disabled = !state.selected || deployment;
-  element("project-permission").textContent = writable ? "You can edit this project's settings." : "Read-only: project settings write permission is required to save changes.";
-  element("profile-permission").textContent = manages ? "You can manage organization model profiles." : "Read-only: organization write or admin permission is required to manage profiles.";
-  element("encryption-status").textContent = config?.encryption_available ? "API keys are encrypted in backend storage and never returned to this page." : "API-key storage is unavailable. Configure STOOPWATCH_SETTINGS_ENCRYPTION_KEY on the backend before creating profiles or replacing keys. Deployment profiles and project settings remain available. Saved UI credentials require the original encryption key for model requests.";
-}
-
-function renderProfile(name) {
-  state.selected = state.profiles.find(profile => profile.name === name) || null;
-  const selected = state.selected;
-  const profile = selected?.profile || {provider: "openai", api_mode: "chat", output_validation_retries: 2};
-  element("model-name").value = selected?.name || "";
-  for (const [key, id] of Object.entries(modelFields)) element(id).value = profile[key] ?? "";
-  element("model-settings").value = JSON.stringify(profile.settings || {}, null, 2);
-  element("sdk-profile").value = JSON.stringify(profile.sdk_profile || {}, null, 2);
-  element("api-key").value = "";
-  element("api-key").required = !selected;
-  element("model-source").textContent = selected ? `${selected.source === "deployment" ? "Deployment profile — change it in deployment configuration." : "Organization profile"} · revision ${selected.revision}` : "New organization profile";
-  element("credential-status").textContent = selected?.api_key_configured ? "A credential is configured. Leave this field blank to retain it." : "A provider API key is required for a new profile.";
-  updatePermissions();
-}
-
-function renderConfiguration(configuration, editorName = element("profile-editor-select").value) {
-  state.configuration = configuration; state.profiles = configuration.profiles;
-  const project = configuration.settings;
-  element("enabled").checked = project.enabled;
-  element("instructions").value = project.instructions || "";
-  element("use-linked").checked = project.use_linked_repositories;
-  element("repository-policies").value = JSON.stringify(project.repositories || [], null, 2);
-  modelOptions(element("profile"), project.profile, "Select a profile");
-  for (const stage of ["investigate", "refine"]) modelOptions(element(`${stage}-profile`), project.stage_profiles[stage], "Use project default");
-  const mcp = element("mcp-servers"); mcp.replaceChildren();
-  for (const server of configuration.mcp_servers) {
-    const label = document.createElement("label"); label.className = "check";
-    const input = document.createElement("input"); input.type = "checkbox"; input.value = server.name;
-    input.checked = project.mcp_servers.includes(server.name); input.dataset.mcp = server.name;
-    const text = document.createElement("span"); text.textContent = `${server.name} · ${server.stages.join(", ")}${server.tools ? ` · tools: ${server.tools.join(", ")}` : ""}`;
-    label.append(input, text); mcp.append(label);
+  el(id) { return this.doc.getElementById(id); }
+  node(tag, text, attrs = {}) {
+    const node = this.doc.createElement(tag); if (text !== undefined) node.textContent = text;
+    for (const [key, value] of Object.entries(attrs)) key === "class" ? node.className = value : node.setAttribute(key, value);
+    return node;
   }
-  if (!configuration.mcp_servers.length) mcp.textContent = "No MCP servers are configured by this deployment.";
-  modelOptions(element("profile-editor-select"), editorName, "Create a new organization profile");
-  renderProfile(element("profile-editor-select").value);
-  element("status").textContent = `Loaded ${configuration.source} project settings · revision ${configuration.revision}.`;
-}
-
-async function refreshProfiles(name) {
-  const result = await request(app.dataset.profiles);
-  state.profiles = result.profiles;
-  state.configuration.profiles = result.profiles;
-  state.configuration.encryption_available = result.encryption_available;
-  modelOptions(element("profile"), element("profile").value, "Select a profile");
-  for (const stage of ["investigate", "refine"]) {
-    const select = element(`${stage}-profile`);
-    modelOptions(select, select.value, "Use project default");
+  option(select, value, label, disabled = false) { const node = this.node("option", label); node.value = value; node.disabled = disabled; node.title = label; select.append(node); }
+  status(message) { this.el("status").textContent = message; }
+  get modelDirty() { return !!this.draft?.dirty || this.invalidModelJSON; }
+  get projectDirty() { return !!this.project?.dirty || this.invalidProjectJSON; }
+  get canManage() { return this.configuration?.can_manage_profiles === true; }
+  get canEdit() { return this.configuration?.can_edit_project === true; }
+  guard(message, dirty) { return !dirty || this.win.confirm(message); }
+  bind() {
+    this.on("models-tab", "click", () => this.tab("models")); this.on("project-tab", "click", () => this.tab("project"));
+    for (const current of ["models", "project"]) this.on(`${current}-tab`, "keydown", event => {
+      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); const target = event.key === "Home" ? "models" : event.key === "End" ? "project" : current === "models" ? "project" : "models"; this.tab(target); this.el(`${target}-tab`).focus(); }
+    });
+    this.on("go-project", "click", () => this.tab("project")); this.on("go-models", "click", () => this.tab("models"));
+    this.on("reload", "click", () => { if (this.guard("Discard unsaved profile and project changes and reload saved settings?", this.modelDirty || this.projectDirty)) this.load(); });
+    this.on("profile-search", "input", () => this.renderProfileList());
+    this.on("profile-editor-select", "change", event => this.switchProfile(event.target.value));
+    this.on("new-profile", "click", () => this.switchProfile(""));
+    this.on("provider-search", "input", () => this.renderProviders());
+    this.on("provider", "change", event => {
+      const value = event.target.value;
+      if (!this.draft || value === this.draft.profile.provider) return;
+      if (!this.guard("Changing provider resets this profile's model, credentials and provider-specific settings. Continue?", !!this.draft.profile.model || this.draft.stored.size > 0 || Object.keys(this.draft.credentials).length > 0)) { event.target.value = this.draft.profile.provider; return; }
+      this.draft.changeProvider(value); this.custom = this.draft.provider?.catalog_selection_sets_model === false; this.renderDraft(); this.fetchCatalog(); this.changed();
+    });
+    this.on("auth-mode", "change", event => {
+      const value = event.target.value;
+      if (!this.guard("Changing authentication requires new credentials. Continue?", this.draft.stored.size > 0 || Object.keys(this.draft.credentials).length > 0)) { event.target.value = this.draft.profile.auth_mode; return; }
+      this.draft.changeAuth(value); this.renderCredentials(); this.changed();
+    });
+    this.on("reset-endpoint", "click", () => { this.el("base-url").value = this.draft.provider?.default_base_url || ""; this.collectModel(); this.changed(); });
+    this.on("catalog-mode", "click", () => this.setCustom(false)); this.on("custom-mode", "click", () => this.setCustom(true));
+    this.on("model-search", "input", () => this.renderCatalog());
+    this.on("catalog-provider", "change", event => this.fetchCatalog({source: event.target.value}));
+    this.on("refresh-catalog", "click", () => this.fetchCatalog({source: this.el("catalog-provider").value, refresh: true}));
+    this.on("model-picker", "change", event => {
+      const model = this.catalog?.models.find(item => this.modelKey(item) === event.target.value); if (!model) return;
+      this.draft.selectModel(model);
+      for (const key of ["model", "catalog_provider", "catalog_model", "context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
+      this.clearErrors(); this.renderCapabilities(model); this.changed();
+    });
+    this.on("model-form", "input", event => {
+      if (["provider-search", "model-search", "provider", "auth-mode", "model-picker", "catalog-provider", "test-timeout", "test-iterations"].includes(event.target.id)) return;
+      this.collectModel(); this.changed();
+    });
+    this.on("model-form", "change", event => {
+      if (["provider", "auth-mode", "model-picker", "catalog-provider"].includes(event.target.id) || event.target.dataset.credentialClear) return;
+      this.collectModel(); this.changed();
+    });
+    this.on("model-form", "submit", event => { event.preventDefault(); this.saveProfile(); });
+    this.on("discard-model", "click", () => { if (this.guard("Discard unsaved changes to this profile?", this.modelDirty)) this.openProfile(this.draft?.row?.name || ""); });
+    this.on("delete-model", "click", () => this.deleteProfile());
+    this.on("validate-model", "click", () => this.probe(false)); this.on("test-model", "click", () => this.probe(true));
+    this.on("stop-test", "click", () => this.activeProbe?.abort());
+    this.on("use-profile", "click", () => {
+      if (!this.canEdit || !this.draft?.row) return;
+      this.el("profile").value = this.draft.name; this.collectProject(); this.permissions(); this.tab("project");
+      this.status(`Selected ${this.draft.name} for this project. Save project settings to apply it.`);
+    });
+    for (const event of ["input", "change"]) this.on("project-form", event, () => { this.collectProject(); this.permissions(); });
+    this.on("project-form", "submit", event => { event.preventDefault(); this.saveProject(); });
+    this.on("discard-project", "click", () => {
+      if (this.guard("Discard unsaved project changes?", this.projectDirty)) { this.project = new ProjectDraft(this.configuration); this.invalidProjectJSON = false; this.renderProject(); this.permissions(); }
+    });
+    this.win.addEventListener("beforeunload", event => { if (this.modelDirty || this.projectDirty || this.activeProbe) { event.preventDefault(); event.returnValue = ""; } });
   }
-  modelOptions(element("profile-editor-select"), name, "Create a new organization profile");
-  renderProfile(name);
-}
-
-async function perform(work, message = "Loading settings…") {
-  if (state.busy) return;
-  state.busy = true; updatePermissions(); element("error").hidden = true;
-  element("status").textContent = message;
-  try { await work(); } catch (error) {
-    element("error").textContent = error.message; element("error").hidden = false;
-    element("status").textContent = "The operation did not complete. Review the error before continuing.";
-  } finally { state.busy = false; updatePermissions(); }
-}
-
-function jsonField(id, array = false) {
-  let value;
-  try { value = JSON.parse(element(id).value); } catch { throw new Error(`${id.replaceAll("-", " ")} must contain valid JSON.`); }
-  if (array ? !Array.isArray(value) : value === null || Array.isArray(value) || typeof value !== "object") {
-    throw new Error(`${id.replaceAll("-", " ")} must be a JSON ${array ? "array" : "object"}.`);
-  }
-  return value;
-}
-
-function projectPayload() {
-  const profile = element("profile").value || null;
-  if (element("enabled").checked && !profile) throw new Error("Select a default model profile before enabling Hunch.");
-  const stageProfiles = {};
-  for (const stage of ["investigate", "refine"]) if (element(`${stage}-profile`).value) stageProfiles[stage] = element(`${stage}-profile`).value;
-  return {expected_revision: state.configuration.revision, settings: {
-    enabled: element("enabled").checked, profile, stage_profiles: stageProfiles,
-    instructions: element("instructions").value, use_linked_repositories: element("use-linked").checked,
-    repositories: jsonField("repository-policies", true),
-    mcp_servers: Array.from(element("mcp-servers").querySelectorAll("input:checked")).map(input => input.value)
-  }};
-}
-
-function profilePayload() {
-  const name = element("model-name").value.trim();
-  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) throw new Error("Use a profile name beginning with a letter and containing letters, digits, hyphens or underscores.");
-  const profile = {};
-  for (const [key, id] of Object.entries(modelFields)) {
-    const value = element(id).value.trim();
-    if (!value) continue;
-    profile[key] = numericFields.has(key) ? Number(value) : value;
-    if (numericFields.has(key) && (!Number.isFinite(profile[key]) || (key !== "timeout_seconds" && !Number.isSafeInteger(profile[key])) || profile[key] < (key === "output_validation_retries" ? 0 : Number.MIN_VALUE))) {
-      throw new Error(`${id.replaceAll("-", " ")} has an invalid number.`);
+  tab(name) {
+    for (const section of ["models", "project"]) {
+      this.el(`${section}-tab`).setAttribute("aria-selected", String(section === name)); this.el(`${section}-tab`).tabIndex = section === name ? 0 : -1;
+      this.el(`${section}-panel`).hidden = section !== name;
     }
   }
-  if (!profile.model || !profile.base_url) throw new Error("Model ID and API endpoint are required.");
-  let endpoint;
-  try { endpoint = new URL(profile.base_url); } catch { throw new Error("Enter a valid HTTP(S) API endpoint."); }
-  if (!["https:", "http:"].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error("Use an HTTP(S) API endpoint without credentials, query parameters or fragments.");
-  profile.settings = jsonField("model-settings"); profile.sdk_profile = jsonField("sdk-profile");
-  const body = {name, expected_revision: state.selected?.revision || 0, profile};
-  if (element("api-key").value) body.api_key = element("api-key").value;
-  else if (!state.selected) throw new Error("An API key is required for a new profile.");
-  return body;
+  clearErrors() {
+    this.pendingErrorFocus = null;
+    this.el("error").hidden = true;
+    for (const node of this.app.querySelectorAll(".field-error")) { node.hidden = true; node.textContent = ""; }
+    for (const node of this.app.querySelectorAll('[aria-invalid="true"]')) node.removeAttribute("aria-invalid");
+  }
+  showError(error) {
+    this.el("error").textContent = error.message || "The service could not be reached. Your edits have been kept. Check your connection and retry.";
+    this.el("error").hidden = false;
+    let focus;
+    for (const [path, message] of Object.entries(error.fields || {})) {
+      let node = this.el(fieldId(path));
+      if (!node && path.startsWith("profile.settings.")) node = this.el("error-profile-settings");
+      if (!node && path.startsWith("profile.sdk_profile.")) node = this.el("error-profile-sdk_profile");
+      if (node) {
+        node.textContent = String(message); node.hidden = false;
+        const input = Array.from(this.app.querySelectorAll(`[aria-describedby~="${node.id}"]`)).find(field => !field.closest("[hidden]"));
+        if (input) { input.setAttribute("aria-invalid", "true"); focus ||= input; }
+        let parent = node.parentElement;
+        while (parent && parent !== this.app) { if (parent.tagName === "DETAILS") parent.open = true; parent = parent.parentElement; }
+      }
+    }
+    this.pendingErrorFocus = focus;
+    this.focusError();
+  }
+  focusError() {
+    const field = this.pendingErrorFocus;
+    // Saving disables the fieldset. Native focus is ignored until its controls
+    // are enabled again; keep the target through the operation's finally block.
+    if (!field || this.busy || field.matches?.(":disabled")) return;
+    field.focus(); this.pendingErrorFocus = null;
+  }
+  async work(fn, message, errorContext) {
+    if (this.busy) return;
+    this.busy = true; this.clearErrors(); this.status(message); this.permissions();
+    try { await fn(); } catch (error) {
+      if (errorContext === "project" && error.fields) {
+        error.fields = Object.fromEntries(Object.entries(error.fields).map(([path, value]) => {
+          path = path.replace(/^settings\./, "");
+          if (path === "profile" || path === "profile.profile") path = "project.profile";
+          else if (path.startsWith("repositories") || path.startsWith("profile.repositories")) path = "project.repositories";
+          return [path, value];
+        }));
+      }
+      this.showError(error); this.status("The operation did not complete. Your current edits have been kept.");
+    }
+    finally { this.busy = false; this.permissions(); this.focusError(); }
+  }
+  async load() {
+    await this.work(async () => {
+      const selected = this.draft?.row?.name;
+      const [project, setup] = await Promise.allSettled([this.api.request(this.app.dataset.api), this.api.request(this.app.dataset.setup)]);
+      if (project.status !== "fulfilled") throw project.reason;
+      this.configuration = project.value; this.project = new ProjectDraft(project.value); this.profiles = project.value.profiles || [];
+      this.invalidProjectJSON = false; this.renderProject();
+      if (setup.status === "fulfilled") {
+        this.setup = setup.value; this.el("test-timeout").value = setup.value.probe_defaults.timeout_seconds;
+        this.el("test-iterations").value = setup.value.probe_defaults.max_iterations;
+        this.openProfile(selected || this.profiles[0]?.name || "");
+        this.status("Settings loaded. Model checks run only when you request them.");
+      } else { this.setup = null; this.draft = null; this.renderProfileList(); this.showError(setup.reason); this.status("Project settings loaded. Model setup is unavailable; reload to retry."); }
+    }, "Loading your configuration…");
+  }
+  renderProfileList() {
+    const select = this.el("profile-editor-select"), selected = this.draft?.row?.name || "";
+    select.replaceChildren();
+    const filtered = matching(this.profiles, this.el("profile-search").value, ["name"]);
+    for (const row of this.profiles) if (filtered.includes(row) || row.name === selected) this.option(select, row.name, `${row.name}${row.source === "deployment" ? " · deployment" : ""}`);
+    select.value = selected;
+    this.el("profile-count").textContent = this.profiles.length;
+    this.el("profiles-empty").hidden = filtered.length > 0;
+    this.el("profiles-empty").textContent = this.profiles.length ? "No matching profiles." : "No profiles yet. Create one to connect your first model.";
+  }
+  switchProfile(name) {
+    if (this.busy || !this.setup) return;
+    if (!this.guard("Discard unsaved changes to this profile? Project changes will be kept.", this.modelDirty)) { this.el("profile-editor-select").value = this.draft?.row?.name || ""; return; }
+    this.openProfile(name);
+  }
+  openProfile(name) {
+    this.draft = new ProfileDraft(this.setup.providers, this.profiles.find(row => row.name === name));
+    this.invalidModelJSON = false; this.custom = !!this.draft.profile.model && !this.draft.profile.catalog_model || this.draft.provider?.catalog_selection_sets_model === false;
+    this.catalog = null; this.el("provider-search").value = ""; this.el("model-search").value = "";
+    this.clearErrors(); this.el("test-result").hidden = true; this.renderProfileList(); this.renderDraft(); this.fetchCatalog(); this.permissions();
+  }
+  renderProviders() {
+    const select = this.el("provider"), current = this.draft.profile.provider; select.replaceChildren();
+    const rows = matching(this.setup.providers, this.el("provider-search").value, ["id", "label", "description"]);
+    for (const provider of this.setup.providers) if (rows.includes(provider) || provider.id === current) this.option(select, provider.id, provider.label + (!provider.available ? " · unavailable" : ""), !provider.available);
+    select.value = current;
+    const unavailable = rows.filter(provider => !provider.available), reasons = this.el("unavailable-providers");
+    reasons.hidden = !unavailable.length; reasons.replaceChildren();
+    if (unavailable.length) {
+      const details = this.node("details"), summary = this.node("summary", `Why ${unavailable.length === 1 ? "this provider is" : "these providers are"} unavailable`);
+      details.open = !!this.el("provider-search").value;
+      details.append(summary);
+      for (const provider of unavailable) details.append(this.node("p", `${provider.label}: ${provider.unavailable_reason}`, {class: "help"}));
+      reasons.append(details);
+    }
+  }
+  renderDraft() {
+    const {profile, provider, row} = this.draft; this.renderProviders();
+    this.el("model-name").value = this.draft.name;
+    this.el("model-source").textContent = row ? `${this.draft.deployment ? "Deployment profile · read only" : "Organization profile"} · revision ${row.revision}` : "New organization profile";
+    this.el("editor-title").textContent = row?.name || "Connect a model";
+    this.el("provider-help").textContent = provider?.unavailable_reason || provider?.description || "Provider unavailable. Choose a supported provider.";
+    for (const [id, options] of [["api-mode", provider?.api_modes], ["auth-mode", provider?.auth_modes?.map(mode => ({value: mode.id, label: mode.label}))]]) {
+      this.el(id).replaceChildren(); for (const option of options || []) this.option(this.el(id), option.value, option.label);
+    }
+    this.el("api-mode-field").hidden = (provider?.api_modes.length || 0) < 2;
+    this.el("auth-mode-field").hidden = (provider?.auth_modes.length || 0) < 2;
+    for (const [key, id] of Object.entries(scalarFields)) this.el(id).value = profile[key] ?? "";
+    this.el("endpoint-field").hidden = provider?.base_url_supported === false;
+    this.el("endpoint-optional").textContent = provider?.base_url_required ? "required" : "optional override";
+    this.el("endpoint-help").textContent = provider?.default_base_url ? `Provider default: ${provider.default_base_url}` : "Use the API base URL for this deployment. Credentials belong in the fields below.";
+    this.el("reset-endpoint").disabled = !provider?.default_base_url;
+    this.el("custom-model-help").textContent = `${provider?.model_help || "The identifier sent to the provider."} For an unlisted model, supply its documented capacities below.`;
+    const label = this.app.querySelector('label[for="model"]'); label.textContent = provider?.model_label || "Model ID";
+    this.renderFields("provider-options", provider?.option_fields || [], profile.provider_options, "option", "profile.provider_options");
+    this.renderFields("generation-settings", provider?.setting_fields || [], profile.settings, "setting", "profile.settings");
+    const regular = new Set(provider?.setting_fields.map(field => field.name));
+    this.el("model-settings").value = JSON.stringify(Object.fromEntries(Object.entries(profile.settings || {}).filter(([key]) => !regular.has(key))), null, 2);
+    this.el("sdk-profile").value = JSON.stringify(profile.sdk_profile || {}, null, 2);
+    this.renderCredentials(); this.setCustom(this.custom, false); this.renderCapabilities(null);
+  }
+  renderFields(containerId, fields, values, prefix, pathPrefix) {
+    const container = this.el(containerId); container.replaceChildren();
+    for (const field of fields) {
+      const path = `${pathPrefix}.${field.name}`, id = `${prefix}-${field.name}`, error = fieldId(path), helpId = `${id}-help`;
+      const wrapper = this.node("div", undefined, {class: "field"});
+      const label = this.node("label", `${field.label}${field.required ? "" : " · optional"}`, {for: id});
+      const input = this.node(field.type === "select" ? "select" : field.type === "textarea" ? "textarea" : "input", undefined, {id, "aria-describedby": `${helpId} ${error}`});
+      if (input.tagName === "INPUT") input.type = field.type;
+      if (field.type === "select") { this.option(input, "", field.required ? "Choose…" : "Provider default"); for (const choice of field.options || []) this.option(input, choice.value, choice.label); }
+      if (field.type === "textarea") input.rows = 5;
+      input.autocomplete = "off"; input.dataset.path = path;
+      for (const key of ["min", "max", "step", "placeholder"]) if (present(field[key])) input.setAttribute(key, field[key]);
+      if (field.type === "number" && !present(field.step)) input.step = "any";
+      if (field.type === "checkbox") input.checked = !!values?.[field.name]; else input.value = values?.[field.name] ?? "";
+      const help = this.node("p", field.help || "", {id: helpId, class: "help"});
+      const errorNode = this.node("p", "", {id: error, class: "field-error"}); errorNode.hidden = true;
+      wrapper.append(label, input, help, errorNode); container.append(wrapper);
+    }
+  }
+  renderCredentials() {
+    const auth = this.draft.auth; this.el("auth-help").textContent = auth?.description || "";
+    this.renderFields("credential-fields", auth?.fields || [], this.draft.credentials, "credential", "credentials");
+    for (const field of auth?.fields || []) {
+      const input = this.el(`credential-${field.name}`), wrapper = input.parentElement;
+      input.autocomplete = "new-password"; input.spellcheck = false;
+      if (field.type === "password" || field.type === "text") {
+        input.type = "password";
+        const reveal = this.node("button", "Show", {type: "button", class: "text-button reveal-secret", "aria-label": `Show entered ${field.label.toLowerCase()}`, "aria-pressed": "false"});
+        reveal.addEventListener("click", () => { const show = input.type === "password"; input.type = show ? "text" : "password"; reveal.textContent = show ? "Hide" : "Show"; reveal.setAttribute("aria-pressed", String(show)); reveal.setAttribute("aria-label", `${show ? "Hide" : "Show"} entered ${field.label.toLowerCase()}`); });
+        wrapper.append(reveal);
+      }
+      const retained = this.draft.retained(field.name);
+      input.placeholder = retained ? "Stored securely — leave blank to keep" : `Enter ${field.label.toLowerCase()}`;
+      input.disabled = !this.setup.encryption_available;
+      if (this.draft.stored.has(field.name) && this.draft.profile.provider === this.draft.row?.profile.provider && this.draft.profile.auth_mode === (this.draft.row?.profile.auth_mode || "api_key")) {
+        const status = this.node("p", retained ? "● Credential stored" : "Credential will be removed", {class: "secret-status"});
+        const label = this.node("label", undefined, {class: "check clear-secret"}), checkbox = this.node("input");
+        checkbox.type = "checkbox"; checkbox.id = `clear-${field.name}`; checkbox.checked = this.draft.clearCredentials.has(field.name); checkbox.dataset.credentialClear = field.name;
+        checkbox.addEventListener("change", () => { this.draft.clearCredential(field.name, checkbox.checked); if (checkbox.checked) input.value = ""; status.textContent = checkbox.checked ? "Credential will be removed" : "● Credential stored"; input.placeholder = checkbox.checked ? `Enter ${field.label.toLowerCase()}` : "Stored securely — leave blank to keep"; this.changed(); });
+        label.append(checkbox, this.node("span", "Remove stored credential when saving")); wrapper.append(status, label);
+      }
+      input.addEventListener("input", () => { this.draft.setCredential(field.name, input.value); const clear = this.el(`clear-${field.name}`); if (clear && input.value) clear.checked = false; });
+    }
+    this.el("credential-notice").textContent = auth?.fields.length ? "Leave a stored credential blank to keep it. New values replace it only when you save; tests use the unsaved values." : "This provider configuration does not use stored credentials.";
+  }
+  setCustom(custom, user = true) {
+    this.custom = custom; this.el("catalog-mode").setAttribute("aria-pressed", String(!custom)); this.el("custom-mode").setAttribute("aria-pressed", String(custom));
+    this.el("catalog-controls").hidden = custom;
+    this.el("custom-model-controls").hidden = !custom && this.draft?.provider?.catalog_selection_sets_model !== false;
+    if (custom && user) { this.el("model").focus(); if (!this.draft?.profile.catalog_model) this.el("capacity-details").open = true; }
+  }
+  modelKey(row) { return `${row.catalog_provider}/${row.catalog_model || row.id}`; }
+  async fetchCatalog({source = "", refresh = false} = {}) {
+    if (!this.draft) return;
+    const sequence = ++this.catalogSequence; this.catalogBusy = true; this.catalog = null; this.renderCatalog();
+    try {
+      const url = new URL(this.app.dataset.catalog, this.win.location.href); url.searchParams.set("provider", this.draft.profile.provider);
+      if (source) url.searchParams.set("catalog_provider", source);
+      if (refresh) url.searchParams.set("refresh", "true");
+      const result = await this.api.request(url.href);
+      if (sequence !== this.catalogSequence) return;
+      this.catalog = result;
+      const select = this.el("catalog-provider"), current = source;
+      select.replaceChildren(); this.option(select, "", "Provider catalog");
+      for (const source of result.catalog_providers || []) this.option(select, source.id, source.name);
+      select.value = (result.catalog_providers || []).some(source => source.id === current) ? current : "";
+    } catch (error) { if (sequence !== this.catalogSequence) return; this.catalog = {models: [], available: false, warning: "The model catalog could not be reached. Retry, or enter a custom model ID and its documented capacities."}; }
+    finally {
+      if (sequence === this.catalogSequence) { this.catalogBusy = false; this.renderCatalog(); const model = this.catalog?.models.find(item => (item.catalog_model || item.id) === (this.draft.profile.catalog_model || this.draft.profile.model) && (!this.draft.profile.catalog_provider || item.catalog_provider === this.draft.profile.catalog_provider)); this.renderCapabilities(model); }
+    }
+  }
+  renderCatalog() {
+    const picker = this.el("model-picker"); picker.replaceChildren();
+    const models = matching(this.catalog?.models || [], this.el("model-search").value, ["id", "name"]).filter(row => !this.el("catalog-provider").value || row.catalog_provider === this.el("catalog-provider").value);
+    for (const model of models) this.option(picker, this.modelKey(model), `${model.name || model.id}${model.tool_call === false ? " · no tool calling" : model.tool_call ? " · tools" : " · tools unconfirmed"}`, model.tool_call === false);
+    const selected = this.catalog?.models.find(item => (item.catalog_model || item.id) === (this.draft?.profile.catalog_model || this.draft?.profile.model) && (!this.draft?.profile.catalog_provider || item.catalog_provider === this.draft.profile.catalog_provider));
+    picker.value = selected ? this.modelKey(selected) : "";
+    this.el("catalog-status").textContent = this.catalogBusy ? "Loading model catalog…" : models.length ? `${models.length} models · ${this.catalog?.source || "provider catalog"}` : this.catalog?.available === false ? "Catalog unavailable. Custom models are still supported." : "No matching models. Try another search or use a custom model ID.";
+    this.el("catalog-warning").hidden = !this.catalog?.warning; this.el("catalog-warning").textContent = this.catalog?.warning || "";
+    this.el("catalog-provider-field").hidden = (this.catalog?.catalog_providers?.length || 0) < 2;
+    this.catalogPermissions();
+  }
+  catalogPermissions() {
+    this.el("model-picker").disabled = this.catalogBusy || this.busy || !this.canManage || !!this.draft?.deployment;
+    this.el("refresh-catalog").disabled = this.catalogBusy || this.busy;
+  }
+  renderCapabilities(model) {
+    const profile = this.draft?.profile;
+    this.el("model-capabilities").hidden = !model && !profile?.model;
+    this.el("selected-model-name").textContent = model?.name || profile?.model || "";
+    this.el("selected-model-id").textContent = model ? `${model.catalog_provider || "Catalog"} / ${model.catalog_model || model.id || profile.model}` : "Custom model · capacities must be documented or catalog-mapped";
+    const support = model?.tool_call ?? model?.tools;
+    this.el("tool-support").textContent = support === true ? "Tool calling" : support === false ? "No tool calling" : "Tools not verified";
+    this.el("tool-support").className = `pill ${support === true ? "pill-success" : support === false ? "pill-error" : "pill-warning"}`;
+    this.el("detected-context").textContent = displayTokens(profile?.context_window || model?.context_window);
+    this.el("detected-output").textContent = displayTokens(profile?.output_limit || model?.output_limit);
+    this.el("detected-reasoning").textContent = model?.reasoning === true ? "Supported" : model?.reasoning === false ? "Not listed" : "Not published";
+  }
+  collectModel(strict = false) {
+    if (!this.draft || this.draft.deployment) return;
+    this.draft.name = this.el("model-name").value;
+    const profile = this.draft.profile;
+    for (const [key, id] of Object.entries(scalarFields)) {
+      const value = this.el(id).value.trim();
+      if (value) profile[key] = numeric.has(key) ? Number(value) : value; else delete profile[key];
+    }
+    profile.model ||= "";
+    try {
+      const extra = jsonObject(this.el("model-settings").value, "profile.settings");
+      const duplicate = (this.draft.provider?.setting_fields || []).find(field => Object.hasOwn(extra, field.name));
+      if (duplicate) throw new FormError("Use the dedicated control for this setting.", {"profile.settings": `Set ${duplicate.label.toLowerCase()} in the control above; remove ${duplicate.name} from additional settings.`});
+      profile.settings = extra; profile.sdk_profile = jsonObject(this.el("sdk-profile").value, "profile.sdk_profile"); this.invalidModelJSON = false;
+    } catch (error) { this.invalidModelJSON = true; if (strict) throw error; }
+    for (const [group, prefix, fields] of [["provider_options", "option", this.draft.provider?.option_fields], ["settings", "setting", this.draft.provider?.setting_fields]]) {
+      profile[group] ||= {};
+      for (const field of fields || []) {
+        const input = this.el(`${prefix}-${field.name}`), value = field.type === "checkbox" ? input.checked : input.value;
+        if (present(value)) profile[group][field.name] = field.type === "number" ? Number(value) : value; else delete profile[group][field.name];
+      }
+    }
+    for (const field of this.draft.auth?.fields || []) this.draft.setCredential(field.name, this.el(`credential-${field.name}`).value);
+  }
+  changed() { this.el("test-result").hidden = true; this.permissions(); }
+  profileOptions(id, selected, placeholder) {
+    const select = this.el(id); select.replaceChildren(); this.option(select, "", placeholder);
+    for (const row of this.profiles) this.option(select, row.name, `${row.name}${row.source === "deployment" ? " · deployment" : ""}`);
+    if (selected && !this.profiles.some(row => row.name === selected)) this.option(select, selected, `${selected} · unavailable`);
+    select.value = selected || "";
+  }
+  renderProject() {
+    const values = this.project.settings;
+    this.el("enabled").checked = values.enabled; this.el("instructions").value = values.instructions || "";
+    this.el("use-linked").checked = values.use_linked_repositories; this.el("repository-policies").value = JSON.stringify(values.repositories || [], null, 2);
+    this.renderProjectProfiles(); const container = this.el("mcp-servers"); container.replaceChildren();
+    for (const server of this.configuration.mcp_servers || []) {
+      const label = this.node("label", undefined, {class: "check"}), input = this.node("input"); input.type = "checkbox"; input.value = server.name; input.checked = values.mcp_servers.includes(server.name);
+      label.append(input, this.node("span", `${server.name} · ${server.stages.join(", ")}`)); container.append(label);
+    }
+    if (!this.configuration.mcp_servers?.length) container.append(this.node("p", "No MCP servers are configured by this deployment.", {class: "empty-state"}));
+    this.el("project-source").textContent = `${this.configuration.source} settings · revision ${this.configuration.revision}`;
+  }
+  renderProjectProfiles() {
+    if (!this.project) return;
+    this.profileOptions("profile", this.project.settings.profile, "Choose a default profile");
+    for (const stage of ["investigate", "refine"]) this.profileOptions(`${stage}-profile`, this.project.settings.stage_profiles?.[stage], "Use project default");
+  }
+  collectProject(strict = false) {
+    if (!this.project) return;
+    const values = this.project.settings;
+    values.enabled = this.el("enabled").checked; values.profile = this.el("profile").value || null;
+    values.stage_profiles = Object.fromEntries(["investigate", "refine"].filter(stage => this.el(`${stage}-profile`).value).map(stage => [stage, this.el(`${stage}-profile`).value]));
+    values.instructions = this.el("instructions").value; values.use_linked_repositories = this.el("use-linked").checked;
+    values.mcp_servers = Array.from(this.el("mcp-servers").querySelectorAll("input:checked"), input => input.value);
+    try { values.repositories = jsonObject(this.el("repository-policies").value, "project.repositories", true); this.invalidProjectJSON = false; }
+    catch (error) { this.invalidProjectJSON = true; if (strict) throw error; }
+  }
+  permissions() {
+    this.catalogPermissions();
+    const locked = this.busy || !this.setup || !this.canManage || this.draft?.deployment;
+    this.el("model-fields").disabled = locked; this.el("project-fields").disabled = this.busy || !this.canEdit;
+    this.el("new-profile").disabled = this.busy || !this.setup || !this.canManage;
+    this.el("profile-editor-select").disabled = this.busy || !this.setup; this.el("profile-search").disabled = this.busy || !this.setup;
+    this.el("reload").disabled = this.busy;
+    this.el("model-name").readOnly = !!this.draft?.row;
+    this.el("save-model").disabled = locked || !this.modelDirty;
+    this.el("discard-model").disabled = this.busy || !this.modelDirty;
+    this.el("delete-model").disabled = locked || !this.draft?.row;
+    this.el("save-project").disabled = this.busy || !this.canEdit || !this.projectDirty;
+    this.el("discard-project").disabled = this.busy || !this.projectDirty;
+    for (const id of ["validate-model", "test-model", "test-timeout", "test-iterations"]) this.el(id).disabled = this.busy || !this.canManage || !this.draft;
+    this.el("use-profile").hidden = !this.draft?.row || this.modelDirty || !this.canEdit;
+    this.el("use-profile").disabled = this.busy;
+    this.el("model-dirty").hidden = !this.modelDirty; this.el("project-dirty").hidden = !this.projectDirty;
+    this.el("project-state").textContent = this.projectDirty ? "Unsaved" : this.project?.settings.enabled ? "Enabled" : "Disabled";
+    this.el("project-state").className = `pill ${this.projectDirty ? "pill-warning" : this.project?.settings.enabled ? "pill-success" : ""}`;
+    this.el("save-hint").textContent = this.draft?.deployment ? "Managed in deployment configuration. Duplicate its settings in a new organization profile to customize." : this.modelDirty ? "Changes apply to new stages after saving." : this.draft?.row ? "All changes saved." : "Complete the profile, then save it for your organization.";
+    this.el("project-permission").textContent = this.canEdit ? "Changes apply when a new investigation stage starts." : "Read only. Project write or admin permission is required to save.";
+    this.el("profile-permission").textContent = this.canManage ? "Organization administrators can manage these profiles." : "Read only. Organization write or admin permission is required to manage profiles or test credentials.";
+    this.el("encryption-status").textContent = this.setup?.encryption_available ? "Credentials are encrypted in backend storage. Saved values are never displayed." : "Credential storage is unavailable. Configure STOOPWATCH_SETTINGS_ENCRYPTION_KEY on the backend to save credentials. Project settings and deployment profiles remain available.";
+    this.el("encryption-status").className = `notice ${this.setup?.encryption_available ? "notice-subtle" : "notice-warning"}`;
+  }
+  async saveProfile() {
+    if (!this.canManage || this.draft?.deployment || !this.draft) return;
+    await this.work(async () => {
+      this.collectModel(true); const body = this.draft.payload();
+      const response = await this.api.request(this.app.dataset.profiles, "POST", body);
+      // Commit the acknowledged row immediately; a follow-up read must not turn a
+      // successful save into a stale-revision retry or leave new secrets in memory.
+      this.profiles = [...this.profiles.filter(row => row.name !== response.profile.name), response.profile].sort((a, b) => a.name.localeCompare(b.name));
+      this.configuration.profiles = this.profiles;
+      this.openProfile(response.profile.name); this.renderProjectProfiles();
+      this.status(`Saved ${body.name}. Choose it in Project setup to use it for this project.`);
+    }, "Saving model profile…");
+  }
+  async saveProject() {
+    if (!this.canEdit || !this.project) return;
+    await this.work(async () => {
+      this.collectProject(true); const result = await this.api.request(this.app.dataset.api, "POST", this.project.payload());
+      this.configuration = result; this.project = new ProjectDraft(result); this.profiles = result.profiles || this.profiles;
+      this.invalidProjectJSON = false; this.renderProject(); this.renderProfileList();
+      this.status("Project settings saved. Your model profile draft has been kept.");
+    }, "Saving project settings…", "project");
+  }
+  async deleteProfile() {
+    if (!this.canManage || !this.draft?.row || this.draft.deployment) return;
+    if (!this.win.confirm(`Delete ${this.draft.name}${this.modelDirty ? " and discard its unsaved edits" : ""}? Profiles in use by a project cannot be deleted.`)) return;
+    await this.work(async () => {
+      const name = this.draft.name;
+      await this.api.request(this.app.dataset.profiles, "DELETE", {name, expected_revision: this.draft.row.revision});
+      this.profiles = this.profiles.filter(row => row.name !== name); this.configuration.profiles = this.profiles;
+      this.openProfile(this.profiles[0]?.name || ""); this.renderProjectProfiles(); this.status("Model profile deleted.");
+    }, "Deleting model profile…");
+  }
+  async probe(billable) {
+    if (!this.canManage || !this.draft || this.busy) return;
+    let body;
+    this.clearErrors();
+    try { this.collectModel(true); body = probePayload(this.draft, this.el("test-timeout").value, this.el("test-iterations").value, billable); }
+    catch (error) { this.showError(error); return; }
+    if (billable && !this.win.confirm(`Send a billable connection and tool-calling test? It may use up to ${body.max_iterations} model calls over ${body.timeout_seconds} seconds. No issue data or repository source will be sent.`)) return;
+    await this.work(async () => {
+      const result = this.el("test-result"), controller = new AbortController(); this.activeProbe = controller;
+      result.hidden = false; result.dataset.state = "running";
+      result.textContent = billable ? `Testing connection and tool calling… up to ${body.max_iterations} model calls, ${body.timeout_seconds} seconds.` : "Checking provider settings and model metadata… no model request is sent.";
+      this.el("stop-test").hidden = !billable;
+      try {
+        const response = await this.api.request(billable ? this.app.dataset.test : this.app.dataset.validate, "POST", body, controller.signal);
+        result.dataset.state = "passed";
+        const usage = response.usage || {};
+        result.textContent = billable ? `Connection and tool calling verified. ${usage.model_calls ?? "—"} model ${usage.model_calls === 1 ? "call" : "calls"} · ${usage.tool_calls ?? "—"} tool ${usage.tool_calls === 1 ? "call" : "calls"} · ${usage.input_tokens ?? "—"} input / ${usage.output_tokens ?? "—"} output tokens · ${((response.duration_ms || 0) / 1000).toFixed(1)}s. Your edits have not been saved.` : "Configuration is valid. No model request was sent. Use the tool test to verify the connection; save to apply these settings.";
+        if (response.capabilities) this.renderCapabilities(response.capabilities);
+        this.status(billable ? "Model test passed. Configuration has not been saved by this test." : "Configuration check passed.");
+      } catch (error) {
+        result.dataset.state = "failed";
+        if (error.name === "AbortError") { result.textContent = "Stopped waiting. The server may continue the test until its displayed time or call limit. Your edits are unchanged."; this.status("Stopped waiting for the model test."); }
+        else { result.textContent = error.message || "The test did not complete. Check your connection and retry."; this.showError(error); this.status("Model verification did not complete. Your edits are unchanged."); }
+      } finally { this.activeProbe = null; this.el("stop-test").hidden = true; }
+    }, billable ? "Verifying connection and tool calling…" : "Checking configuration…");
+  }
 }
 
-element("reload").addEventListener("click", () => perform(async () => renderConfiguration(await request(app.dataset.api))));
-element("profile-editor-select").addEventListener("change", event => renderProfile(event.target.value));
-element("project-form").addEventListener("submit", event => {
-  event.preventDefault();
-  if (!state.configuration?.can_edit_project) return;
-  perform(async () => {
-    renderConfiguration(await request(app.dataset.api, "POST", projectPayload()));
-    element("status").textContent = "Project settings saved. New stages use the updated settings.";
-  }, "Saving project settings…");
-});
-element("model-form").addEventListener("submit", event => {
-  event.preventDefault();
-  if (!state.configuration?.can_manage_profiles || state.selected?.source === "deployment") return;
-  perform(async () => {
-    const body = profilePayload();
-    await request(app.dataset.profiles, "POST", body);
-    element("api-key").value = "";
-    await refreshProfiles(body.name);
-    element("status").textContent = "Model profile saved. New stages use the updated profile.";
-  }, "Saving model profile…");
-});
-element("delete-model").addEventListener("click", () => {
-  if (!state.configuration?.can_manage_profiles || !state.selected || state.selected.source === "deployment") return;
-  if (!window.confirm(`Delete model profile ${state.selected.name}? Profiles used by a project cannot be deleted.`)) return;
-  perform(async () => {
-    await request(app.dataset.profiles, "DELETE", {name: state.selected.name, expected_revision: state.selected.revision});
-    await refreshProfiles("");
-    element("status").textContent = "Model profile deleted.";
-  }, "Deleting model profile…");
-});
-perform(async () => renderConfiguration(await request(app.dataset.api)));
+const app = typeof document !== "undefined" && document.getElementById("settings-app");
+if (app) { const page = new SettingsPage(app); page.load(); }

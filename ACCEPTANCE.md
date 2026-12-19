@@ -1,12 +1,12 @@
 # Stoopwatch acceptance evidence
 
-Recorded **2026-12-18**. No existing Sentry deployment, Kubernetes workload or
+Updated **2026-12-19**. No existing Sentry deployment, Kubernetes workload or
 GitLab project was changed. No Docker daemon, container build or VM was started.
 PostgreSQL tests used a disposable native localhost process and isolated databases.
 
 ## Automated verification
 
-**305 Python tests passed, zero skipped**, plus **11 JavaScript UI tests**.
+**408 Python tests passed, zero skipped**, plus **23 JavaScript UI tests**.
 Ruff, Python compilation, JavaScript syntax and Git whitespace checks passed.
 Both wheels built; the shim wheel contains its page assets, no backend package,
 and no dependency declarations that could upgrade Sentry's environment. The image
@@ -14,7 +14,9 @@ recipe/configuration snippet received static checks only.
 
 Coverage includes:
 
-- Actual PydanticAI OpenAI Chat/Responses and Anthropic loops, read-only MCP,
+- Actual PydanticAI native provider HTTP/gRPC tool loops (including Google,
+  Bedrock/Mantle, Azure, Groq, Mistral, Cohere, Hugging Face, OpenRouter, Cloudflare,
+  xAI and gateway adapters), OpenAI Chat/Responses and Anthropic, read-only MCP,
   configurable report correction, validated citations, GLM failure reasons,
   cancellation, safe diagnostics and no hidden 50-request limit.
 - PostgreSQL request deduplication, actor/scope binding, revisions, explicit
@@ -40,7 +42,8 @@ Coverage includes:
   session/CSRF, current access, repository linking, safe preview and authenticated
   Markdown downloads. Settings routes add independent project/organization write
   permissions, current signed authorization, CSRF and immutable route scope.
-  Eleven JavaScript behavior tests cover issue and settings page actions.
+  JavaScript behavior tests cover issue actions, provider-aware forms, credential
+  changes, independent drafts, safe saves, catalog refresh and validation focus.
 
 The independent review identified cancellation during threaded archive restoration
 and database-pool starvation during concurrent transfers. Both were fixed and have
@@ -55,6 +58,23 @@ a regression. The independent skills reviewer repeated the original failure
 cases successfully after the fixes, including binary-read recovery and correct
 evidence hashes; the cancellation regression exercises the signed API and actual
 PostgreSQL store while retaining current Sentry access and run ownership checks.
+
+The model-setup review covered encrypted structured credentials, legacy envelope
+and schema compatibility, immutable deployment-profile tests, current native
+permissions, diagnostic deadlines and disconnect cleanup. It found and corrected
+stale worker catalog metadata, credential-switch event ordering, save acknowledgment
+handling, catalog refresh/source selection and disabled-control races.
+
+An isolated headless Chromium session exercised the real settings assets against
+`tests/settings_preview.py`, a localhost fixture with synthetic catalog/test
+responses and fake credentials. Checks covered provider search, Coding Plan
+endpoint selection, model selection, validation, explicit diagnostic consent,
+profile saving, independent project/model drafts, discard guards, read-only
+permissions and invalid-field keyboard focus. Desktop and 390-pixel mobile
+screenshots were inspected; both model and project mobile views had no horizontal
+overflow. Browser testing found native-fetch binding and validation-focus timing
+bugs; both were fixed with regressions and rechecked in the browser. The browser
+session and fixture servers were closed afterward.
 
 ## Large source and storage checks
 
@@ -100,6 +120,16 @@ the skill through PydanticAI Harness, read and cited the supporting file, and
 produced a validated brief: **4 model calls, 6 tool calls, 33,015 input tokens and
 956 output tokens**. The **64,072-byte** source file remained unchanged. This
 check also used disposable local source and did not contact Sentry or SCM.
+
+The provider-aware settings API was then checked with the same live account:
+an organization profile was saved through signed ingress, its credentials were
+encrypted in a disposable PostgreSQL database, and a subsequent test used the
+retained credential without resubmission. The native **Z.ai Coding Plan** profile
+passed the verified tool round trip in **7,751 ms**, with **2 model calls, 1 tool
+call, 841 input tokens and 36 output tokens**. The test emitted safe started/passed
+activity events, returned no secrets and removed its scratch workspace. Its
+database was dropped afterward. Sentry authorization was a fixture for this check;
+it does not constitute installed-Sentry acceptance.
 
 ## Reproduce
 

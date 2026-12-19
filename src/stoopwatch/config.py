@@ -60,9 +60,11 @@ def http_url(value: str) -> str:
 
 class ModelOptions(StrictModel):
     """Shared nonsecret model configuration for deployment and UI profiles."""
-    provider: Literal["openai", "anthropic"]
+    provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
-    base_url: str
+    base_url: str | None = None
+    auth_mode: str = "api_key"
+    provider_options: dict[str, Any] = Field(default_factory=dict)
     api_mode: Literal["chat", "responses"] = "chat"
     catalog_provider: str | None = None
     catalog_model: str | None = None
@@ -71,15 +73,25 @@ class ModelOptions(StrictModel):
     max_output_tokens: int | None = Field(default=None, gt=0)
     max_iterations: int | None = Field(default=None, gt=0)
     output_validation_retries: int = Field(default=2, ge=0)
-    timeout_seconds: float | None = Field(default=None, gt=0)
+    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     settings: dict[str, Any] = Field(default_factory=dict)
     sdk_profile: dict[str, Any] = Field(default_factory=dict)
 
-    _url = field_validator("base_url")(http_url)
+    @field_validator("base_url")
+    @classmethod
+    def valid_endpoint(cls, value: str | None) -> str | None:
+        return http_url(value) if value else None
+
+    @model_validator(mode="after")
+    def valid_provider(self) -> "ModelOptions":
+        from .providers import validate_profile
+        validate_profile(self)
+        return self
 
 
 class ModelProfile(ModelOptions):
-    api_key: SecretReference
+    api_key: SecretReference | None = None
+    credentials: dict[str, SecretReference] = Field(default_factory=dict)
 
 
 class MCPServer(StrictModel):
