@@ -155,7 +155,7 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Upgrade from the initial settings UI
 
-Install matching **0.2.0a3** backend and shim wheels (or rebuild their images).
+Install backend **0.2.0a4** and shim **0.2.0a3** wheels (or rebuild their images).
 Complete the backend replica upgrade before serving the new shim UI and accepting
 configuration changes; do not mix backend versions during configuration writes.
 Keep the existing settings encryption key. Existing API-key profiles are read

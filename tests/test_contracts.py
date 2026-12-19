@@ -69,6 +69,9 @@ def test_native_exact_byte_signatures_rotation_and_non_elevated_renewal():
 
 
 def test_environment_and_file_configuration_does_not_disclose_secrets(monkeypatch, tmp_path):
+    for name in ("STOOPWATCH_ERROR_DSN", "STOOPWATCH_ENVIRONMENT", "STOOPWATCH_RELEASE",
+                 "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE"):
+        monkeypatch.delenv(name, raising=False)
     value = configuration().model_dump(mode="json")
     monkeypatch.setenv("STOOPWATCH_CONFIG_JSON", json.dumps(value))
     actual, base = load_settings()

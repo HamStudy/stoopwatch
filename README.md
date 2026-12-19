@@ -293,14 +293,34 @@ calls and token usage. Safe model failures retain HTTP status, finish reason and
 exception classification. Logs omit prompts, source, event bodies and credentials;
 there are no successful per-tool or per-token info messages.
 
-Optional Sentry error reporting:
+Enable Sentry error reporting directly through pod environment variables; no
+monitoring entries in the configuration JSON are required:
 
-```json
-{"error_dsn":{"kind":"env","name":"STOOPWATCH_ERROR_DSN"},"environment":"production","release":"your-release"}
+```dotenv
+STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
+STOOPWATCH_ENVIRONMENT=production
+STOOPWATCH_RELEASE=stoopwatch@0.2.0a4
 ```
 
+The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also
+work. For each setting, `STOOPWATCH_*` takes precedence over `SENTRY_*`, which takes
+precedence over the existing JSON setting. An explicitly empty DSN disables
+reporting. With no overrides, reporting remains disabled unless JSON configures
+it, environment defaults to `production`, and release detection remains with the
+SDK. Explicit empty environment/release strings remain empty rather than falling
+back to a lower-priority variable.
+
+The [Kubernetes example](deploy/kubernetes.yaml) already imports the `stoopwatch`
+Secret using `envFrom`; adding `STOOPWATCH_ERROR_DSN` to that Secret is sufficient
+to enable reporting. Set environment/release as ordinary pod variables or include
+them in the same Secret. Existing JSON `error_dsn` environment/file references
+continue to work when no direct DSN variable is set. Environment changes are read
+at process startup. This direct-variable support requires backend **0.2.0a4** or
+later; the **0.2.0a3** shim remains compatible.
+
 Use a separate error project. Reporting uses sanitized classifications, IDs and
-application frame locations; automatic SDK request capture is disabled.
+application frame locations; automatic SDK request capture is disabled. The DSN
+is retained as a secret reference and is not inherited by agent/MCP subprocesses.
 
 ```sh
 stoopwatch inspect --organization 1 --project 2 --group 3 --run 4 --user 5

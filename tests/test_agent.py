@@ -333,13 +333,16 @@ def test_directory_pages_include_recursive_source_and_symlinks_in_stable_order(t
 async def test_stdio_mcp_uses_same_loop_and_explicit_tool_policy_with_scrubbed_environment(tmp_path, endpoint, monkeypatch, server_name):
     url, replies, requests = endpoint
     monkeypatch.setenv("UNRELATED_SERVICE_SECRET", "must-not-inherit")
+    monkeypatch.setenv("STOOPWATCH_ERROR_DSN", "https://private-key@sentry.example.invalid/1")
+    monkeypatch.setenv("SENTRY_DSN", "https://another-private-key@sentry.example.invalid/2")
     script = tmp_path / "mcp_fixture.py"
     script.write_text('''import os
 from mcp.server.mcpserver import MCPServer
 mcp = MCPServer("fixture", log_level="ERROR")
 @mcp.tool()
 def echo() -> str:
-    return os.environ.get("MCP_FIXTURE_VALUE", "missing") + ":" + str("UNRELATED_SERVICE_SECRET" in os.environ) + ":" + os.getcwd() + ":" + os.environ["HOME"]
+    leaked = any(name in os.environ for name in ("UNRELATED_SERVICE_SECRET", "STOOPWATCH_ERROR_DSN", "SENTRY_DSN"))
+    return os.environ.get("MCP_FIXTURE_VALUE", "missing") + ":" + str(leaked) + ":" + os.getcwd() + ":" + os.environ["HOME"]
 @mcp.tool()
 def forbidden() -> str:
     return "not allowed"

@@ -5,6 +5,10 @@
 # for runtime dependencies. A scratch PVC is optional; PostgreSQL is persistent.
 # For UI-managed API keys, include STOOPWATCH_SETTINGS_ENCRYPTION_KEY in the
 # stoopwatch Secret. All replicas must share it; back it up separately from the DB.
+# Optional Sentry error reporting: add STOOPWATCH_ERROR_DSN to that same Secret.
+# STOOPWATCH_ENVIRONMENT and STOOPWATCH_RELEASE may be ordinary pod env variables
+# or keys in the Secret. No monitoring JSON entries are required. Standard
+# SENTRY_DSN / SENTRY_ENVIRONMENT / SENTRY_RELEASE names are also accepted.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

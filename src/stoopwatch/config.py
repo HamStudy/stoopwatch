@@ -199,12 +199,30 @@ class Settings(StrictModel):
             raise ValueError("work_root must be an absolute writable scratch path")
         return self
 
+def _monitoring_environment(settings: Settings) -> Settings:
+    """Deployment environment overrides JSON; retain secret references, not DSNs."""
+    overrides = {}
+    for field, names in {
+        "error_dsn": ("STOOPWATCH_ERROR_DSN", "SENTRY_DSN"),
+        "environment": ("STOOPWATCH_ENVIRONMENT", "SENTRY_ENVIRONMENT"),
+        "release": ("STOOPWATCH_RELEASE", "SENTRY_RELEASE"),
+    }.items():
+        name = next((name for name in names if name in os.environ), None)
+        if name is not None:
+            value = os.environ[name]
+            if field == "error_dsn":
+                overrides[field] = EnvironmentSecret(kind="env", name=name) if value else None
+            else:
+                overrides[field] = value
+    return settings.model_copy(update=overrides)
+
+
 def load_settings(path: str | None = None) -> tuple[Settings, Path | None]:
     inline = os.environ.get("STOOPWATCH_CONFIG_JSON")
     configured_path = path or os.environ.get("STOOPWATCH_CONFIG")
     if inline is not None and configured_path is not None:
         raise StoopwatchError("configuration", "Choose JSON environment configuration or a configuration file")
     if inline is not None:
-        return Settings.model_validate_json(inline), None
+        return _monitoring_environment(Settings.model_validate_json(inline)), None
     source = Path(configured_path or "stoopwatch.json").resolve()
-    return Settings.model_validate(json.loads(source.read_text())), source.parent
+    return _monitoring_environment(Settings.model_validate(json.loads(source.read_text()))), source.parent

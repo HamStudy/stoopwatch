@@ -6,7 +6,7 @@ PostgreSQL tests used a disposable native localhost process and isolated databas
 
 ## Automated verification
 
-**408 Python tests passed, zero skipped**, plus **23 JavaScript UI tests**.
+For **0.2.0a3**, **408 Python tests passed, zero skipped**, plus **23 JavaScript UI tests**.
 Ruff, Python compilation, JavaScript syntax and Git whitespace checks passed.
 Both wheels built; the shim wheel contains its page assets, no backend package,
 and no dependency declarations that could upgrade Sentry's environment. The image
@@ -75,6 +75,14 @@ screenshots were inspected; both model and project mobile views had no horizonta
 overflow. Browser testing found native-fetch binding and validation-focus timing
 bugs; both were fixed with regressions and rechecked in the browser. The browser
 session and fixture servers were closed afterward.
+
+The **0.2.0a4 backend** follow-up adds direct monitoring environment variables.
+Its focused run passed **74 tests**: configuration/contracts plus actual stdio
+MCP subprocess isolation. These cover both namespaced and standard Sentry names,
+file/inline configuration, precedence, explicit disablement, DSN redaction and
+service initialization through a mocked reporter. An independent review repeated
+the 15 new monitoring tests successfully. No live telemetry or PostgreSQL process
+was needed for this follow-up; the full 0.2.0a3 suite was not repeated.
 
 ## Large source and storage checks
 
