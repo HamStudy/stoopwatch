@@ -7,7 +7,8 @@ Missing evidence can produce a `needs_context` report with explicit open questio
 
 The issue-launched Hunch popup dispatches `root_cause` to `investigate` and
 `solution` to `refine` through the same durable worker queue. Reports become
-native root-cause/solution artifacts plus a Hunch status/report artifact. Native
+native root-cause/solution artifacts; owned progress/report data lives separately
+in run metadata, so it cannot prematurely complete a native result card. Native
 run UUIDs identify Sentry's mirror; separate command request IDs and revisions
 identify refinements. Completion callbacks are delivered independently of agent
 execution, so a callback retry never makes another model call. The popup uses

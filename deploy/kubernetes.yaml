@@ -1,6 +1,6 @@
 # Supply your built image, ConfigMap and Secret before applying. This example
 # creates no database, integration credentials, extra runner or execution pod.
-# Use matching 0.6.0a1 backend/shim wheels, stock Sentry 26.11.0 and a schema-3 DB.
+# Use matching 0.6.0a2 backend/shim wheels, stock Sentry 26.11.0 and a schema-3 DB.
 # Secret entries include STOOPWATCH_DATABASE_URL, SEER_API_SHARED_SECRET,
 # SEER_RPC_SHARED_SECRET (callbacks), SCM_RPC_SHARED_SECRET and
 # STOOPWATCH_GIT_PRIVATE_KEY. Model keys may instead be managed in Hunch settings.

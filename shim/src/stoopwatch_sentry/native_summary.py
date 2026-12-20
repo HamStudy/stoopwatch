@@ -39,8 +39,7 @@ def issue_summary(group, state, *, event_id=None):
         return result
     if not isinstance(run, dict) or not isinstance(run.get("blocks"), list):
         raise NativeStateUnavailable("The investigation service returned an invalid summary state.")
-    hunch = next((artifact.get("data") for block in reversed(run["blocks"])
-                  for artifact in block.get("artifacts", []) if artifact.get("key") == "hunch"), None)
+    hunch = run.get("stoopwatch")
     if hunch is None:
         # Dispatch can be pending or failed before a Hunch report exists.
         return result

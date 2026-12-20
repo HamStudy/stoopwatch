@@ -94,6 +94,18 @@ class NativeStore:
             raise StoopwatchError("not_found", "The Hunch run was not found in this organization")
         return Scope.model_validate(row)
 
+    async def reference(self, organization_id, run_id):
+        """Return the persisted Sentry UUID, not an inferred numeric identity."""
+        async with self.pool.connection() as connection:
+            row = await (await connection.execute(
+                "SELECT n.run_uuid FROM stoopwatch.native_requests n "
+                "JOIN stoopwatch.commands c ON c.id=n.command_id "
+                "WHERE n.organization_id=%s AND c.run_id=%s LIMIT 1",
+                (organization_id, run_id))).fetchone()
+        if row is None:
+            raise StoopwatchError("not_found", "The native investigation reference was not found")
+        return str(row["run_uuid"])
+
     async def claim(self, owner, lease_seconds):
         async with self.pool.connection() as connection:
             row = await (await connection.execute(

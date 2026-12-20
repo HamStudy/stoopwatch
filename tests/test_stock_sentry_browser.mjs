@@ -8,6 +8,7 @@
  * to an existing Playwright index.mjs. No browser/product dependencies are bundled.
  */
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {readFileSync, readdirSync, statSync, existsSync, mkdirSync} from "node:fs";
 import {createServer} from "node:http";
@@ -44,15 +45,15 @@ assert.equal(hashes.digest("hex"), "e2c354be9dc81b2c196e5614346633cd50d966630ba3
 const requests = [];
 const unexpected = [];
 const nativeCommands = [];
-let runStarted = false, refined = false, handedOff = false, configured = true;
+let runStarted = false, currentStage = "investigate", processing = false, configured = true;
 fixture.organization.features = ["autofix-page", "seer-added", "seer-primary-nav", "seer-automations", "scm-git-endpoint"];
 let origin;
 const settingsPath = "/stoopwatch/41/projects/4/settings/";
-const markdown = "# Hunch browser fixture\n\nSynthetic evidence and proposed fix.\n";
-const hunchArtifact = {run_id: 19, revision: 2, status: "completed", current_stage: "investigate",
-  owner_user_id: 7, brief_available: true, can_cancel: false, can_refine: true, delivery_pending: false,
-  report: {summary: "Synthetic evidence and proposed fix.", diagnosis: "The fixture deliberately supplies no production data.",
-    confidence: "likely", proposed_fix: ["Verify the independently supplied assistant UI."]}};
+const markdown = "# Hunch browser fixture\n\nSynthetic evidence and proposed fix.\n\n## Evidence\n\nRepository and submodule pins omitted from the visible summary.\n\n## Verification\n\n- Check the failure condition.\n";
+const projectedStates = JSON.parse(execFileSync(process.env.STOOPWATCH_TEST_PYTHON || "python3", ["tests/native_browser_payloads.py"],
+  {cwd: root, env: {...process.env, PYTHONPATH: "src:shim/src"}, encoding: "utf8"}));
+const missingState = {state_missing: true, sentry_run_id: "08d7dc94-1052-42df-bf1a-555652aef340",
+  message: "This saved investigation is unavailable in the configured service. Start a new investigation to continue."};
 const jsonCopy = value => JSON.parse(JSON.stringify(value));
 function renderOwned(name, values) {
   let html = readFileSync(path.join(shim, name), "utf8");
@@ -125,28 +126,14 @@ const server = createServer((request, response) => {
         let raw = "";
         request.on("data", part => raw += part);
         request.on("end", () => { const body = JSON.parse(raw); nativeCommands.push(body);
-          runStarted = true; refined ||= body.step === "solution"; handedOff ||= body.step === "code_changes";
+          runStarted = true; currentStage = {root_cause: "investigate", solution: "refine", code_changes: "handoff"}[body.step]; processing = true;
           send({run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55"}); });
         return;
       }
-      if (!runStarted) return send({autofix: null});
-      const blocks = [{id: "root", timestamp: "2026-12-19T12:00:00Z", loading: false,
-        message: {role: "assistant", content: "Hunch diagnosis", metadata: {step: "root_cause"}},
-        artifacts: [{key: "root_cause", reason: "Hunch investigation", data: {
-          one_line_description: "Synthetic evidence and proposed fix.", five_whys: [],
-          cause: "The fixture deliberately supplies no production data.", reproduction_steps: []}}]}];
-      if (refined) blocks.push({id: "plan", timestamp: "2026-12-19T12:00:00Z", loading: false,
-        message: {role: "assistant", content: "Hunch proposed fix", metadata: {step: "solution"}},
-        artifacts: [{key: "solution", reason: "Hunch proposed fix", data: {one_line_summary: "Proposed correction", steps: [{title: "Step 1", description: "Check the failure condition."}]}}]});
-      const handoffText = "## Hunch: ready for your coding agent\n\nHunch has not edited source, run tests, created a pull request, or launched a coding agent.\n\nOpen **Hunch tools**, then select **Download hunch.md**, and give it to your chosen coding agent.";
-      if (handedOff) blocks.push({id: "handoff", timestamp: "2026-12-19T12:00:00Z", loading: false,
-        message: {role: "assistant", content: handoffText, metadata: {step: "code_changes"}},
-        artifacts: [{key: "hunch_handoff", reason: "Hunch Markdown handoff; no source changes", data: {brief_available: true}}]});
-      blocks.push({id: "status", timestamp: "2026-12-19T12:00:00Z", loading: false,
-        message: {role: "assistant", content: handedOff ? handoffText : "Hunch brief is ready", metadata: {step: handedOff ? "code_changes" : refined ? "solution" : "root_cause"}},
-        artifacts: [{key: "hunch", data: {...hunchArtifact, current_stage: handedOff ? "handoff" : refined ? "refine" : "investigate", completed_stage: handedOff ? "handoff" : refined ? "refine" : "investigate"}}]});
-      return send({autofix: {run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55",
-        status: "completed", updated_at: "2026-12-19T12:00:00Z", owner_user_id: 7, repo_pr_states: {}, blocks}});
+      if (!runStarted) return send({autofix: null, stoopwatch: missingState});
+      // Real backend projection, with only the shim's envelope adaptation.
+      const state = jsonCopy(projectedStates[`${currentStage}_${processing ? "running" : "completed"}`]);
+      return send({autofix: {...state, sentry_run_id: state.metadata.sentry_run_id, stoopwatch: state.metadata.hunch}});
     }
     if (route.endsWith("/autofix/setup/")) return send({integration: {ok: configured}, billing: {hasAutofixQuota: true},
       setupAcknowledgement: {orgHasAcknowledged: true, userHasAcknowledged: true}, seerReposLinked: false,
@@ -204,6 +191,7 @@ try {
   origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({headless: true});
   const context = await browser.newContext({serviceWorkers: "block"});
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {origin});
   // Never contact Sentry, a model provider, or any external service from fixtures.
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   context.setDefaultTimeout(15000);
@@ -225,13 +213,29 @@ try {
   await page.getByRole("button", {name: "Resolve", exact: true}).waitFor();
   const nativeTab = page.getByRole("tab", {name: "Autofix", exact: true});
   await nativeTab.first().click();
+  const missingPopupEvent = page.waitForEvent("popup");
+  await launcher.click();
+  const missingPopup = await missingPopupEvent;
+  await missingPopup.getByText(missingState.message, {exact: true}).waitFor();
+  assert.equal(await missingPopup.locator("#start").isEnabled(), true, "Missing history does not disable a new investigation.");
+  assert.equal(nativeCommands.length, 0, "Reading missing history never starts model work.");
+  await missingPopup.close();
   await page.getByRole("button", {name: "Start Analysis", exact: true}).click();
+  await page.getByText("Thinking", {exact: true}).first().waitFor();
+  assert.equal(await page.getByText(/Seer failed to generate a root cause/).count(), 0);
+  assert.equal(nativeCommands[0].run_id, undefined, "Fresh analysis does not reuse an unavailable run.");
+  assert.equal(nativeCommands[0].sentry_run_id, undefined);
+  processing = false;
   await page.getByText("Synthetic evidence and proposed fix.", {exact: true}).first().waitFor();
   assert.equal(nativeCommands[0].step, "root_cause");
   await page.getByRole("button", {name: "Yes, make a plan", exact: true}).click();
-  await page.getByText("Proposed correction", {exact: true}).first().waitFor();
+  await page.getByText("Thinking", {exact: true}).first().waitFor();
+  processing = false;
+  await page.getByText("Check the failure condition.", {exact: true}).first().waitFor();
   assert.equal(nativeCommands.at(-1).step, "solution");
   await page.getByRole("button", {name: "Yes, write a code fix", exact: true}).click();
+  await page.getByText("Thinking", {exact: true}).first().waitFor();
+  processing = false;
   await page.getByRole("heading", {name: "Hunch: ready for your coding agent"}).waitFor();
   assert.equal(nativeCommands.at(-1).step, "code_changes", "Native coding action uses the service contract, not a label interception.");
   const popupEvent = page.waitForEvent("popup");
@@ -243,10 +247,13 @@ try {
   await popup.getByRole("heading", {name: "Latest findings"}).waitFor({state: "visible"});
   assert.match(await popup.title(), /^Hunch .* Stoopwatch$/);
   assert.equal(await popup.locator("#report").innerText().then(text => text.includes("Synthetic evidence and proposed fix.")), true);
+  await popup.getByRole("button", {name: "Copy Markdown", exact: true}).click();
+  await popup.getByText("Full Markdown report copied.", {exact: true}).waitFor();
+  assert.equal(await popup.evaluate(() => navigator.clipboard.readText()), markdown, "Copy uses the entire authorized Markdown export, not the rendered summary.");
   const settingsEvent = popup.waitForEvent("popup");
   await popup.getByRole("button", {name: "Settings", exact: true}).click();
   const settings = await settingsEvent;
-  await settings.getByRole("heading", {name: "Give Hunch the right model."}).waitFor({state: "visible"});
+  await settings.getByRole("heading", {name: "Hunch settings"}).waitFor({state: "visible"});
   assert.equal(new URL(settings.url()).pathname, settingsPath);
   const settingsClosed = settings.waitForEvent("close");
   await settings.getByRole("button", {name: "Done — return to issue"}).click();
@@ -316,7 +323,7 @@ try {
   const configureEvent = unconfigured.waitForEvent("popup");
   await unconfigured.getByRole("link", {name: "Project settings", exact: true}).click();
   const configurePopup = await configureEvent;
-  await configurePopup.getByRole("heading", {name: "Give Hunch the right model."}).waitFor();
+  await configurePopup.getByRole("heading", {name: "Hunch settings"}).waitFor();
   assert.equal(nativeCommands.length, 3, "Configuration opens from the script extension without starting a run.");
   await configurePopup.close(); await unconfigured.close();
   assert.deepEqual(unexpected, [], "A stock or shim asset was missing.");

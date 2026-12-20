@@ -24,6 +24,11 @@ class NativeStateUnavailable(APIException):
     default_code = "backend_unavailable"
 
 
+class NativeStateMismatch(NotFound):
+    default_detail = "The saved investigation reference does not match this service's run state."
+    default_code = "investigation_state_mismatch"
+
+
 def command_body(value):
     """Accept the stock browser/API contract; extensions belong only to our subclass."""
     from rest_framework import serializers
@@ -63,8 +68,7 @@ def command_body(value):
 
 def hunch_state(run, state, user_id):
     """Find the authoritative Hunch revision and verify the initiating user."""
-    hunch = next((artifact.data for block in reversed(state.blocks) for artifact in block.artifacts
-                  if artifact.key == "hunch"), None)
+    hunch = state.metadata.get("hunch")
     if not isinstance(hunch, dict) or hunch.get("run_id") != run.seer_run_state_id or type(hunch.get("revision")) is not int:
         raise NativeStateUnavailable("The investigation has no usable current revision. Refresh to retry.")
     if hunch.get("owner_user_id") != user_id:
@@ -158,8 +162,8 @@ def dispatch(request, group, command):
             existing = require_autofix_run_for_group(group, resolved.seer_run_state_id, sources=("autofix",))
         except SeerPermissionError:
             raise NotFound("The investigation does not belong to this issue") from None
+        state = fetch_state(group, existing.run, user_id)
         if "hunch_request_id" not in command:
-            state = fetch_state(group, existing.run.seer_run_state_id, user_id)
             command = continuation_command(command, existing.run, state, user_id)
             if isinstance(command, Response):
                 return command.data, command.status_code
@@ -196,23 +200,45 @@ def dispatch(request, group, command):
 
 def mirror_state(mirror, *, failed=False):
     """Represent native lifecycle without inventing a Hunch report or revision."""
-    reason = "native_dispatch_failed" if failed else None
     if failed:
-        message = "Sentry could not start this investigation. Check service logs before retrying."
-    else:
-        message = "Sentry is creating the investigation. Waiting for the service to acknowledge it."
+        return unavailable_state(mirror, "mirror_failed",
+            "Sentry could not start this investigation. Check service logs, then start a new investigation when ready.")
     return {"autofix": {"run_id": mirror.run.seer_run_state_id, "sentry_run_id": str(mirror.run.uuid),
-        "feature_id": "autofix", "status": "error" if failed else "processing", "blocks": [],
-        "failure_reason": reason,
-        "stoopwatch": {"mirror_pending": not failed, "mirror_failed": failed, "owner_user_id": mirror.run.user_id, "message": message}}}
+        "feature_id": "autofix", "status": "processing", "blocks": [], "failure_reason": None,
+        "stoopwatch": {"mirror_pending": True, "mirror_failed": False, "owner_user_id": mirror.run.user_id,
+                       "message": "Sentry is creating the investigation. Waiting for the service to acknowledge it."}}}
 
 
-def fetch_state(group, run_id, user_id):
+def unavailable_state(mirror, reason, message):
+    return {"autofix": None, "stoopwatch": {
+        reason: True, "sentry_run_id": str(mirror.run.uuid), "message": message,
+    }}
+
+
+def missing_state(group, mirror, *, mismatch=False):
+    """A native mirror is not a usable run when its service state is absent.
+
+    Stock Sentry can start a new analysis from ``autofix: null``. The owned
+    client retains the missing identity and explanation instead of silently
+    displaying another run or inventing a result/revision for this one.
+    """
+    run = mirror.run
+    reason = "state_mismatch" if mismatch else "state_missing"
+    logger.warning("native_%s organization_id=%s project_id=%s group_id=%s run_id=%s sentry_run_id=%s",
+        reason, group.organization.id, group.project_id, group.id, run.seer_run_state_id, run.uuid,
+        extra={"organization_id": group.organization.id, "project_id": group.project_id,
+               "group_id": group.id, "run_id": run.seer_run_state_id, "sentry_run_id": str(run.uuid)})
+    message = ("Sentry's saved investigation reference does not match the state in the configured Stoopwatch service. "
+               if mismatch else "Sentry lists this investigation, but its saved state is unavailable in the configured Stoopwatch service. ")
+    return unavailable_state(mirror, reason, message + "You can start a new investigation; it will make new model calls.")
+
+
+def fetch_state(group, run, user_id):
     """Read current native state, preserving safe access and dependency errors."""
     from sentry.seer.agent.client_utils import fetch_run_status
 
     try:
-        return fetch_run_status(run_id, group.organization,
+        state = fetch_run_status(run.seer_run_state_id, group.organization,
             viewer_context={"organization_id": group.organization.id, "user_id": user_id})
     except Exception as error:
         from sentry.seer.models import SeerApiError
@@ -226,10 +252,17 @@ def fetch_state(group, run_id, user_id):
         if error.status == 403:
             raise PermissionDenied("Current access does not permit reading this investigation.") from None
         logger.warning("native_state_failed organization_id=%s project_id=%s group_id=%s run_id=%s upstream_status=%s",
-            group.organization.id, group.project_id, group.id, run_id, error.status,
+            group.organization.id, group.project_id, group.id, run.seer_run_state_id, error.status,
             extra={"organization_id": group.organization.id, "project_id": group.project_id, "group_id": group.id,
-                   "run_id": run_id, "upstream_status": error.status})
+                   "run_id": run.seer_run_state_id, "upstream_status": error.status})
         raise NativeStateUnavailable() from None
+    expected = {"organization_id": group.organization.id, "project_id": group.project_id, "group_id": group.id,
+                "sentry_run_id": str(run.uuid)}
+    metadata = state.metadata
+    if state.run_id != run.seer_run_state_id or not isinstance(metadata, dict) or any(
+            type(metadata.get(key)) is not type(value) or metadata.get(key) != value for key, value in expected.items()):
+        raise NativeStateMismatch()
+    return state
 
 
 def read(request, group):
@@ -252,9 +285,19 @@ def read(request, group):
     failed = mirror.run.mirror_status == SeerRunMirrorStatus.FAILED
     if failed or mirror.run.seer_run_state_id is None:
         return mirror_state(mirror, failed=failed)
-    state = fetch_state(group, mirror.run.seer_run_state_id, acting_user_id(request.user))
+    try:
+        state = fetch_state(group, mirror.run, acting_user_id(request.user))
+    except NotFound as error:
+        mismatch = isinstance(error, NativeStateMismatch)
+        response = missing_state(group, mirror, mismatch=mismatch)
+        if selected is not None:
+            raise NotFound({"detail": response["stoopwatch"]["message"],
+                            "code": "investigation_state_mismatch" if mismatch else "investigation_state_missing",
+                            "sentry_run_id": str(mirror.run.uuid)}) from None
+        return response
     return {"autofix": {"run_id": state.run_id, "sentry_run_id": str(mirror.run.uuid), "feature_id": "autofix",
         "status": state.status, "failure_reason": state.failure_reason,
+        "stoopwatch": state.metadata.get("hunch"),
         "blocks": [block.dict() for block in state.blocks], "updated_at": state.updated_at,
         "pending_user_input": state.pending_user_input.dict() if state.pending_user_input else None,
         "repo_pr_states": {}, "coding_agents": {}}}
@@ -265,8 +308,7 @@ def repository_state(state):
     run = state.get("autofix")
     if run is None:
         return {"repos": []}
-    hunch = next((artifact["data"] for block in reversed(run.get("blocks", []))
-                  for artifact in block["artifacts"] if artifact["key"] == "hunch"), {})
+    hunch = run.get("stoopwatch") or {}
     repos = []
     for repository in hunch.get("repositories", []):
         owner, _, name = repository["full_name"].rpartition("/")

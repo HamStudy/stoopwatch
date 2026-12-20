@@ -156,6 +156,7 @@ class HostBoundary:
         self.backend = {"ready": True, "enabled": True, "model_configured": True, "credentials_configured": True, "problems": []}
         self.native_run_matches = True
         self.run_write = True
+        self.native_uuid = "11111111-1111-4111-8111-111111111111"
 
     def authorize(self, request, group, *, write=False, require_ai=True):
         if not self.ai or not self.read or (write and not self.run_write):
@@ -196,6 +197,7 @@ class HostBoundary:
             raise NotFound("Investigation belongs to another issue")
         if write and not self.run_write:
             raise PermissionDenied("Investigation write scope missing")
+        return self.native_uuid
 
     def proxy_native(self, action, payload):
         self.calls.append((action, payload))
@@ -329,7 +331,7 @@ def test_brief_download_is_server_owned_and_rechecks_access():
     assert response["Content-Disposition"] == 'attachment; filename="hunch.md"'
     assert response["Cache-Control"] == "private, no-store"
     assert response["X-Content-Type-Options"] == "nosniff"
-    assert host.calls[-1] == ("brief", {"run_id": 19,
+    assert host.calls[-1] == ("brief", {"run_id": 19, "sentry_run_id": host.native_uuid,
         "organization_id": 4512603652161536, "project_id": 4, "group_id": 12})
     for field in ("access", "ai", "read"):
         setattr(host, field, False)
@@ -390,7 +392,8 @@ def test_native_cancel_uses_real_run_binding_write_permissions_and_csrf():
     assert post(client, csrf, 'cancel', **{**payload, 'expected_revision': True}).status_code == 400
     assert post(client, csrf, 'cancel', **payload).status_code == 200
     assert host.calls[-1] == ('update', {'organization_id': 4512603652161536, 'project_id': 4, 'group_id': 12,
-        'run_id': 19, 'payload': {'type': 'stop', 'request_id': payload['request_id'], 'expected_revision': 3}})
+        'run_id': 19, 'sentry_run_id': host.native_uuid,
+        'payload': {'type': 'stop', 'request_id': payload['request_id'], 'expected_revision': 3}})
     host.run_write = False
     assert post(client, csrf, 'cancel', **payload).status_code == 403
     host.run_write = True
@@ -524,9 +527,9 @@ def test_native_repository_route_returns_only_inspected_read_only_context():
     path = PAGE.replace("setup/", "repos/")
     host.backend = {"autofix": None}
     assert client.get(path).json() == {"repos": []}
-    host.backend = {"autofix": {"blocks": [{"artifacts": [{"key": "hunch", "data": {"repositories": [
+    host.backend = {"autofix": {"blocks": [], "stoopwatch": {"repositories": [
         {"repository_id": 90, "full_name": "group/subgroup/project", "external_id": "90", "provider": "gitlab",
-         "integration_id": 15, "branch": "release", "commit": "a" * 40}]}}]}]}}
+         "integration_id": 15, "branch": "release", "commit": "a" * 40}]}}}
     response = client.get(path)
     assert response.status_code == 200
     [repo] = response.json()["repos"]

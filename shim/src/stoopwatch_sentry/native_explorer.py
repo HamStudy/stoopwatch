@@ -117,7 +117,7 @@ def build_explorer_urlpatterns(host):
             mirror = run_mirror(host, request, organization, run_id)
             if isinstance(mirror, Response):
                 return private_response(mirror.data, mirror.status_code)
-            state = fetch_state(mirror.group, mirror.run.seer_run_state_id, acting_user_id(request.user))
+            state = fetch_state(mirror.group, mirror.run, acting_user_id(request.user))
             return private_response({"session": state.dict(), "sentry_run_id": str(mirror.run.uuid), "feature_id": "autofix"})
 
         def post(self, request, organization, run_id=None):
@@ -135,7 +135,7 @@ def build_explorer_urlpatterns(host):
                     return private_response(mirror.data, mirror.status_code)
                 group = mirror.group
                 user_id = acting_user_id(request.user)
-                state = fetch_state(group, mirror.run.seer_run_state_id, user_id)
+                state = fetch_state(group, mirror.run, user_id)
                 value = chat_command(command, mirror, state, user_id)
                 if isinstance(value, Response):
                     return private_response(value.data, value.status_code)
@@ -154,11 +154,12 @@ def build_explorer_urlpatterns(host):
             if isinstance(mirror, Response):
                 return private_response(mirror.data, mirror.status_code)
             user_id = acting_user_id(request.user)
-            state = fetch_state(mirror.group, mirror.run.seer_run_state_id, user_id)
+            state = fetch_state(mirror.group, mirror.run, user_id)
             hunch = hunch_state(mirror.run, state, user_id)
             if state.status != "processing":
                 return private_response({"run_id": mirror.run.seer_run_state_id, "sentry_run_id": str(mirror.run.uuid)}, 202)
             result, status = host.proxy_native("update", {**scope_for(mirror.group), "run_id": mirror.run.seer_run_state_id,
+                "sentry_run_id": str(mirror.run.uuid),
                 "payload": {"type": "stop", "request_id": request_identity(mirror.run, {"operation": "stop",
                     "revision": hunch["revision"], "user_id": user_id}), "expected_revision": hunch["revision"]}})
             return private_response({**result, "run_id": mirror.run.seer_run_state_id, "sentry_run_id": str(mirror.run.uuid)},

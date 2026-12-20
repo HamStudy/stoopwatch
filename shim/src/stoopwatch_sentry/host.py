@@ -106,9 +106,10 @@ class SentryHost:
         if write and not self.can_write_issue(request, group):
             raise PermissionDenied("The required investigation write scope is missing")
         try:
-            require_autofix_run_for_group(group, run_id)
+            mirror = require_autofix_run_for_group(group, run_id, sources=("autofix",))
         except SeerPermissionError:
             raise NotFound("The investigation does not belong to this issue") from None
+        return str(mirror.run.uuid)
 
     def native_mirror_ready(self, group, run_id, run_uuid):
         from sentry.seer.models.run import SeerAgentRun, SeerRunMirrorStatus

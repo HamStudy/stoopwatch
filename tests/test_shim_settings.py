@@ -306,7 +306,7 @@ def test_native_project_settings_entry_uses_owned_page_and_native_authorization(
     client = Client()
     response = client.get(page)
     assert response.status_code == 200
-    assert b'Give Hunch the right model' in response.content
+    assert b'<h1>Hunch settings</h1>' in response.content
     assert b'settings.js' in response.content
     assert client.get(page, HTTP_X_ANONYMOUS="1").status_code == 403
     assert client.get(page.replace('/4/', '/99/')).status_code == 404

@@ -81,8 +81,8 @@ def build_urlpatterns(host):
                 raise ParseError("Only run_id is accepted")
             host.authorize(request, group)
             run_id = integer(body["run_id"], "run_id")
-            host.authorize_native_run(request, group, run_id)
-            result, status = host.proxy_native("brief", {**scope_for(group), "run_id": run_id})
+            native_uuid = host.authorize_native_run(request, group, run_id)
+            result, status = host.proxy_native("brief", {**scope_for(group), "run_id": run_id, "sentry_run_id": native_uuid})
             if status != 200:
                 return private_response(result, status)
             if not isinstance(result.get("content"), str):
@@ -107,8 +107,8 @@ def build_urlpatterns(host):
             except (ValueError, TypeError, AttributeError):
                 raise ParseError("request_id must be a UUID") from None
             host.authorize(request, group)
-            host.authorize_native_run(request, group, run_id, write=True)
-            result, status = host.proxy_native("update", {**scope_for(group), "run_id": run_id,
+            native_uuid = host.authorize_native_run(request, group, run_id, write=True)
+            result, status = host.proxy_native("update", {**scope_for(group), "run_id": run_id, "sentry_run_id": native_uuid,
                 "payload": {"type": "stop", "request_id": request_id, "expected_revision": revision}})
             return private_response(result, status)
 

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 from asgi_lifespan import LifespanManager
-from test_native_seer import PRINCIPAL, REPORT, SCOPE, post, service
+from test_native_seer import NATIVE, PRINCIPAL, REPORT, SCOPE, post, service
 
 from stoopwatch.capabilities import Capabilities
 from stoopwatch.capabilities.hunch.workflow import Workflow
@@ -34,7 +34,7 @@ async def test_native_saved_report_rechecks_actual_artifacts_and_preserves_event
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
         response = await post(client, "explorer/state", {"organization_id": 41, "run_id": 1})
         assert response.status_code == 200
-        hunch = response.json()["session"]["blocks"][-1]["artifacts"][0]["data"]
+        hunch = response.json()["session"]["metadata"]["hunch"]
         assert hunch["event_id"] == "a" * 32
         assert hunch["report"] == REPORT
         services.bridge.repository.assert_awaited_once_with(SCOPE, PRINCIPAL, 1)
@@ -42,7 +42,7 @@ async def test_native_saved_report_rechecks_actual_artifacts_and_preserves_event
         services.bridge.authorize_evidence_projects.side_effect = StoopwatchError("forbidden", "Trace project access revoked")
         response = await post(client, "explorer/state", {"organization_id": 41, "run_id": 1})
         assert response.status_code == 403
-        response = await post(client, "explorer/brief", {**SCOPE.model_dump(), "run_id": 1})
+        response = await post(client, "explorer/brief", {**SCOPE.model_dump(), "run_id": 1, "sentry_run_id": NATIVE["run_uuid"]})
         assert response.status_code == 403
         services.bridge.authorize_evidence_projects.side_effect = None
         services.bridge.call.return_value = {"repositories": []}

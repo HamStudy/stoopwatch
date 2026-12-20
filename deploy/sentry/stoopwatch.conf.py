@@ -12,7 +12,7 @@ STOOPWATCH_ENABLED = os.environ.get("STOOPWATCH_ENABLED", "true").lower() == "tr
 if STOOPWATCH_ENABLED:
     INJECTED_SCRIPT_ASSETS = [
         *INJECTED_SCRIPT_ASSETS,
-        "/stoopwatch/assets/launcher.js?v=0.6.0a1",
+        "/stoopwatch/assets/launcher.js?v=0.6.0a2",
     ]
     # Keep the native engine options and alias. Only the browser capability
     # context on native Seer surfaces is adapted; native templates are unchanged.

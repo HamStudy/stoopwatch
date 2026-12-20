@@ -25,6 +25,19 @@ export function connectionNeedsAttention(profile, provider) {
     field.required && !present(profile.provider_options?.[field.name]) ||
     present(profile.provider_options?.[field.name]) && profile.provider_options[field.name] !== field.default);
 }
+export function matchingModel(profile, models = []) {
+  const matches = models.filter(model => (model.catalog_model || model.id) === (profile.catalog_model || profile.model) &&
+    (!profile.catalog_provider || model.catalog_provider === profile.catalog_provider));
+  return matches.length === 1 ? matches[0] : null;
+}
+export function modelDetailsMode(profile, provider) {
+  if (present(profile.context_window) || present(profile.output_limit)) return "manual";
+  if (provider?.catalog_selection_sets_model === false || profile.catalog_model && profile.catalog_model !== profile.model) return "catalog";
+  return "auto";
+}
+export function hasModelLimits(model) {
+  return [model?.context_window, model?.output_limit].every(value => Number.isSafeInteger(value) && value > 0) && model.output_limit <= model.context_window;
+}
 export class FormError extends Error {
   constructor(message, fields = {}, status = 0) { super(message); this.fields = fields; this.status = status; }
 }
@@ -92,12 +105,16 @@ export class ProfileDraft {
   retained(name) {
     return this.stored.has(name) && !this.clearCredentials.has(name) && this.profile.provider === this.row?.profile.provider && this.profile.auth_mode === (this.row?.profile.auth_mode || "api_key");
   }
-  selectModel(model) {
+  selectModel(model, {preserveIdentifier = false} = {}) {
     this.profile.catalog_provider = model.catalog_provider;
     this.profile.catalog_model = model.catalog_model || model.id;
-    if (this.provider?.catalog_selection_sets_model !== false) this.profile.model = model.id;
+    if (!preserveIdentifier && this.provider?.catalog_selection_sets_model !== false) this.profile.model = model.id;
     delete this.profile.context_window; delete this.profile.output_limit;
     this.suggestName();
+  }
+  setModelDetailsMode(mode) {
+    if (mode !== "catalog") { delete this.profile.catalog_provider; delete this.profile.catalog_model; }
+    if (mode !== "manual") { delete this.profile.context_window; delete this.profile.output_limit; }
   }
   payload({validate = true} = {}) {
     if (this.deployment) return {name: this.name, expected_revision: this.row.revision || 0};

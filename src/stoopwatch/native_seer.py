@@ -59,6 +59,7 @@ class BatchRequest(StrictModel):
 
 class BriefRequest(Scope):
     run_id: StrictInt = Field(gt=0)
+    sentry_run_id: UUID
 
 
 class StopPayload(StrictModel):
@@ -76,7 +77,7 @@ def artifact(key, data, reason):
 
 
 def project_state(run, principal, *, can_write):
-    """Project validated stored reports into native blocks and one Hunch artifact."""
+    """Project validated reports into native blocks and owned Hunch metadata."""
     current_step = next(step for step, stage in STEPS.items() if stage == run["current_stage"])
     latest = run["artifacts"].get(run["completed_stage"], {})
     report = latest.get("report")
@@ -105,16 +106,23 @@ def project_state(run, principal, *, can_write):
                  if run.get("native_delivery_error") else None)}
     blocks = []
     reports = dict(run["artifacts"])
+    active = run["status"] in {"queued", "running"}
+    if active:
+        stages = list(STEPS.values())
+        for stage in stages[stages.index(run["current_stage"]):]:
+            # Prior briefs stay available in Hunch tools, but an active rerun
+            # must not present its previous result as the new native completion.
+            reports.pop(stage, None)
     # An investigation already produces a validated proposed fix. A native
     # root-cause→solution request can publish both pieces from that same report;
     # it does not invent a second model stage or automatically execute code.
-    complete_proposal = (run.get("native_stopping_point") == "solution"
+    complete_proposal = (not active and run.get("native_stopping_point") == "solution"
                          and run["completed_stage"] == "investigate")
     if complete_proposal:
         reports["refine"] = reports.get("investigate")
         if run["status"] == "completed":
             current_step = "solution"
-    if run.get("native_stopping_point") == "code_changes" and run["completed_stage"] == "refine":
+    if not active and run.get("native_stopping_point") == "code_changes" and run["completed_stage"] == "refine":
         reports["handoff"] = reports["refine"]
         if run["status"] == "completed":
             current_step = "code_changes"
@@ -142,26 +150,29 @@ def project_state(run, principal, *, can_write):
         blocks.append({"id": f"hunch-{run['id']}-{stage}", "timestamp": run["updated_at"], "loading": False,
             "message": {"role": "assistant", "content": content, "metadata": {"step": stage}},
             "artifacts": [native]})
-    if error:
+    if active:
+        # Stock Sentry recognizes this exact native sentinel as unfinished.
+        text = "Thinking..."
+    elif error:
         text = error["message"]
-    elif run["status"] in {"queued", "running"}:
-        text = {"root_cause": "Hunch is investigating the issue.",
-                "solution": "Hunch is refining the proposed fix.",
-                "code_changes": "Hunch is preparing the Markdown handoff."}[current_step]
     elif not run.get("project_enabled", True):
         text = "Hunch is disabled for this project. Saved evidence is unavailable."
     else:
         text = (handoff_message() if report and current_step == "code_changes" else
                 "Hunch's investigation brief is ready." if report else "Hunch was cancelled.")
-    blocks.append({"id": f"hunch-{run['id']}-status", "timestamp": run["updated_at"], "loading": False,
-        "message": {"role": "assistant", "content": text, "metadata": {"step": current_step}},
-        "artifacts": [artifact("hunch", hunch, "Hunch report and available actions")]})
+    blocks.append({"id": f"hunch-{run['id']}-status", "timestamp": run["updated_at"], "loading": active,
+        # Stock Sentry treats any artifact, or any assistant message other than
+        # this native sentinel, as a completed section even while processing.
+        "message": {"role": "assistant", "content": text,
+                    "metadata": {"step": current_step}},
+        "artifacts": []})
     return {"run_id": run["id"], "blocks": blocks, "status": NATIVE_STATUS[run["status"]],
             "updated_at": run["updated_at"], "owner_user_id": run["owner_user_id"], "repo_pr_states": {},
             "failure_reason": error["kind"] if error else None,
             # Stop the native pipeline at the delivered stage. Handoff contains
             # no patches and must never trigger automatic PR creation.
-            "metadata": {**run["scope"], "stopping_point": current_step}}
+            "metadata": {**run["scope"], "sentry_run_id": run["sentry_run_id"],
+                         "stopping_point": current_step, "hunch": hunch}}
 
 
 def handoff_message():
@@ -257,7 +268,11 @@ class NativeSeer:
         scope = await service.store.native.scope(request.organization_id, request.run_id)
         principal.assert_scope(scope)
         access = await service.bridge.authorization(scope, principal)
+        reference = await service.store.native.reference(request.organization_id, request.run_id)
+        if isinstance(request, BriefRequest) and str(request.sentry_run_id) != reference:
+            raise StoopwatchError("not_found", "The native reference does not belong to this Hunch run")
         run = await service.store.read(scope, request.run_id)
+        run = {**run, "sentry_run_id": reference}
         try:
             await service.configuration.project(scope)
         except StoopwatchError as error:
@@ -293,8 +308,11 @@ class NativeSeer:
             raise StoopwatchError("unsupported", "Use the native solution action to refine a Hunch brief; this update is not supported")
         service = self.services
         scope = await service.store.native.scope(request.organization_id, request.run_id)
-        if scope != Scope.model_validate(request.model_dump(exclude={"run_id", "payload"})):
+        if scope != Scope.model_validate(request.model_dump(exclude={"run_id", "sentry_run_id", "payload"})):
             raise StoopwatchError("not_found", "The Hunch run was not found for this issue")
+        reference = await service.store.native.reference(request.organization_id, request.run_id)
+        if str(request.sentry_run_id) != reference:
+            raise StoopwatchError("not_found", "The native reference does not belong to this Hunch run")
         await service.bridge.authorize(scope, principal, write=True)
         result = await service.store.cancel(scope, request.run_id, principal,
             request.payload.expected_revision, request_id=request.payload.request_id)
@@ -303,7 +321,7 @@ class NativeSeer:
 
     async def brief(self, request, principal):
         run, _ = await self._read(request, principal)
-        scope = Scope.model_validate(request.model_dump(exclude={"run_id"}))
+        scope = Scope.model_validate(request.model_dump(exclude={"run_id", "sentry_run_id"}))
         if run["scope"] != scope.model_dump():
             raise StoopwatchError("not_found", "The Hunch run was not found for this issue")
         if not run.get("project_enabled", True):

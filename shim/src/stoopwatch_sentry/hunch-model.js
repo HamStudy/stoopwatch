@@ -1,17 +1,26 @@
 /** Native Autofix transport and Hunch artifact validation, independent of the DOM. */
 export class HunchError extends Error {
-  constructor(message, status = 0, uncertain = false) { super(message); this.status = status; this.uncertain = uncertain; }
+  constructor(message, status = 0, uncertain = false, code = "") { super(message); this.status = status; this.uncertain = uncertain; this.code = code; }
 }
 
 export function hunchState(response) {
   const run = response?.autofix;
-  if (run === null) return null;
+  if (run === null) {
+    const reason = ["state_missing", "state_mismatch", "mirror_failed"].find(key => response.stoopwatch?.[key] === true);
+    if (reason) {
+      const {sentry_run_id, message} = response.stoopwatch;
+      if (typeof sentry_run_id !== "string" || !sentry_run_id || typeof message !== "string" || !message) {
+        throw new HunchError("Sentry returned an unreadable investigation. Refresh to retry.");
+      }
+      return {[reason]: true, sentry_run_id, message};
+    }
+    return null;
+  }
   if (!run || !Array.isArray(run.blocks)) throw new HunchError("Sentry returned an unreadable investigation. Refresh to retry.");
-  if ((run.run_id === null || Number.isSafeInteger(run.run_id) && run.run_id > 0) && typeof run.sentry_run_id === "string" && typeof run.stoopwatch?.mirror_pending === "boolean" &&
-      typeof run.stoopwatch.mirror_failed === "boolean" && (run.stoopwatch.mirror_pending || run.stoopwatch.mirror_failed)) {
+  if ((run.run_id === null || Number.isSafeInteger(run.run_id) && run.run_id > 0) && typeof run.sentry_run_id === "string" && run.stoopwatch?.mirror_pending === true) {
     return {sentry_run_id: run.sentry_run_id, native_status: run.status, ...run.stoopwatch};
   }
-  const value = run.blocks.flatMap(block => block.artifacts || []).findLast(item => item.key === "hunch")?.data;
+  const value = run.stoopwatch;
   if (!value || !Number.isSafeInteger(value.run_id) || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
       !["queued", "running", "completed", "failed", "cancelled"].includes(value.status) ||
       !["investigate", "refine", "handoff"].includes(value.current_stage) || !Number.isSafeInteger(value.owner_user_id) ||
@@ -30,7 +39,7 @@ export function setupState(response) {
 }
 
 export const runIdentity = state => state?.sentry_run_id || state?.run_id || null;
-export const isActive = state => !!state && (["queued", "running"].includes(state.status) || state.mirror_pending && !state.mirror_failed);
+export const isActive = state => !!state && (["queued", "running"].includes(state.status) || state.mirror_pending === true && !state.mirror_failed);
 export const needsPolling = state => isActive(state) || !!state?.delivery_pending;
 
 export class HunchApi {
@@ -61,12 +70,23 @@ export class HunchApi {
       const message = response.status === 409 ? "The investigation changed elsewhere. Refresh and review its current state; your context has been kept."
         : response.status === 401 || response.status === 403 ? "Your current Sentry session or permissions do not allow this operation. Sign in again or check project access."
           : typeof data.message === "string" ? data.message : typeof data.detail === "string" ? data.detail : "The operation failed. Check the service logs and refresh.";
-      throw new HunchError(message, response.status, mutation && response.status >= 500);
+      throw new HunchError(message, response.status, mutation && response.status >= 500, typeof data.code === "string" ? data.code : "");
     }
     return data;
   }
   setup() { return this.request(this.api + "setup/").then(setupState); }
-  state({latest = false} = {}) { return this.request(this.api + "?mode=explorer" + (!latest && this.selectedRun ? `&sentry_run_id=${encodeURIComponent(this.selectedRun)}` : "")).then(hunchState); }
+  async state({latest = false} = {}) {
+    const selectedRun = !latest && this.selectedRun;
+    try {
+      return hunchState(await this.request(this.api + "?mode=explorer" + (selectedRun ? `&sentry_run_id=${encodeURIComponent(selectedRun)}` : "")));
+    } catch (error) {
+      const reason = {investigation_state_missing: "state_missing", investigation_state_mismatch: "state_mismatch"}[error.code];
+      if (selectedRun && error.status === 404 && reason) {
+        return {[reason]: true, sentry_run_id: selectedRun, message: error.message};
+      }
+      throw error;
+    }
+  }
   start(body) { return this.request(this.api + "?mode=explorer", {method: "POST", body}); }
   cancel(body) { return this.request(this.extras + "cancel/", {method: "POST", body}); }
   brief(runId) { return this.request(this.extras + "brief/", {method: "POST", body: {run_id: runId}, markdown: true}); }

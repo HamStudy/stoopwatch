@@ -7,14 +7,14 @@ const asset = name => readFileSync(new URL(`../shim/src/stoopwatch_sentry/${name
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const modelUrl = moduleUrl(asset("hunch-model.js"));
 const {HunchApi, HunchError, PendingAction, hunchState, setupState, isActive, needsPolling, runIdentity} = await import(modelUrl);
-const {HunchPage} = await import(new URL("../shim/src/stoopwatch_sentry/hunch.js", import.meta.url));
+const {HunchPage, copyMarkdown} = await import(new URL("../shim/src/stoopwatch_sentry/hunch.js", import.meta.url));
 const {issueLocation, installLauncher, nativeSeerScope, installScopeNavigation} = await import(moduleUrl(asset("launcher-module.js")));
 const report = {summary: "Observed failure", diagnosis: "Verified cause", confidence: "likely", evidence: [{id: "E1", source: "repository:file", observation: "Actual evidence"}], proposed_fix: ["Proposed fix"], unknowns: []};
 const state = (changes = {}) => ({run_id: 19, revision: 3, status: "completed", current_stage: "investigate", owner_user_id: 7, brief_available: true, can_cancel: false, can_refine: true, delivery_pending: false, report, ...changes});
-const response = value => ({autofix: {run_id: value.run_id, sentry_run_id: "native-id", blocks: [{artifacts: [{key: "hunch", data: value}]}]}});
+const response = value => ({autofix: {run_id: value.run_id, sentry_run_id: "native-id", blocks: [], stoopwatch: value}});
 const setup = {ready: true, can_write: true, settings_url: "/stoopwatch/org/projects/project/settings/", problems: []};
 
-test("native report artifact is used intact, including failed-stage saved evidence", () => {
+test("owned state extension is used intact, including failed-stage saved evidence", () => {
   const value = state({status: "failed", error: {kind: "provider_error", message: "Provider rejected response"}});
   const parsed = hunchState(response(value));
   assert.deepEqual(parsed.report, report); assert.equal(parsed.error.kind, "provider_error");
@@ -27,10 +27,17 @@ test("pending and failed native admission have no fabricated Hunch run or revisi
   const pending = hunchState({autofix: {run_id: null, sentry_run_id: "native-pending", status: "processing", blocks: [], stoopwatch: {mirror_pending: true, mirror_failed: false, message: "Starting", owner_user_id: 7}}});
   assert.equal(pending.run_id, undefined); assert.equal(pending.revision, undefined); assert.equal(isActive(pending), true); assert.equal(needsPolling(pending), true);
   assert.equal(runIdentity(pending), "native-pending");
-  const failed = hunchState({autofix: {run_id: null, sentry_run_id: "native-failed", status: "error", blocks: [], stoopwatch: {mirror_pending: false, mirror_failed: true, message: "Start failed", owner_user_id: 7}}});
+  const failed = hunchState({autofix: null, stoopwatch: {sentry_run_id: "native-failed", mirror_failed: true, message: "Start failed"}});
   assert.equal(failed.status, undefined); assert.equal(isActive(failed), false); assert.equal(needsPolling(failed), false);
-  const acknowledgedFailure = hunchState({autofix: {run_id: 19, sentry_run_id: "native-acknowledged", status: "error", blocks: [], stoopwatch: {mirror_pending: false, mirror_failed: true, message: "Mirror flush failed"}}});
-  assert.equal(acknowledgedFailure.run_id, undefined); assert.equal(acknowledgedFailure.revision, undefined); assert.equal(acknowledgedFailure.mirror_failed, true);
+  assert.equal(failed.run_id, undefined); assert.equal(failed.revision, undefined); assert.equal(failed.mirror_failed, true);
+});
+
+test("a missing service state retains its identity without a fabricated report or revision", () => {
+  const missing = hunchState({autofix: null, stoopwatch: {sentry_run_id: "native-missing", state_missing: true, message: "Saved state is unavailable. Start a new investigation."}});
+  assert.equal(missing.state_missing, true); assert.equal(runIdentity(missing), "native-missing");
+  assert.equal(missing.run_id, undefined); assert.equal(missing.revision, undefined); assert.equal(missing.report, undefined);
+  assert.equal(isActive(missing), false); assert.equal(needsPolling(missing), false);
+  assert.throws(() => hunchState({autofix: null, stoopwatch: {state_missing: true}}), /unreadable investigation/);
 });
 
 test("setup requires explicit readiness and permissions; terminal delivery still polls", () => {
@@ -92,6 +99,7 @@ test("readonly viewers retain saved report/download but cannot start, refine or 
   const {page, node} = pageFixture(); page.setup = {...setup, can_write: false}; page.render();
   assert.equal(node("start").disabled, true); assert.equal(node("refine").disabled, true); assert.equal(node("instruction-field").hidden, true);
   assert.equal(node("download").hidden, false); assert.equal(node("download").disabled, false); assert.deepEqual(page.renderedReport, report);
+  assert.equal(node("copy").hidden, false); assert.equal(node("copy").disabled, false);
 });
 
 test("failed refinement preserves completed findings with clear saved-report and failure notices", () => {
@@ -105,7 +113,8 @@ test("native outbox pending blocks mutations and failed admission exposes a new 
   const {page, node} = pageFixture(); page.state = {mirror_pending: true, mirror_failed: false, message: "Starting"}; page.render();
   assert.equal(node("start").disabled, true); assert.equal(node("status").textContent, "Starting"); assert.equal(node("download").hidden, true);
   page.state = {mirror_pending: false, mirror_failed: true, message: "Delivery failed"}; page.render();
-  assert.equal(node("start").disabled, false); assert.equal(node("status").textContent, "Delivery failed");
+  assert.equal(node("start").disabled, false); assert.equal(node("status").textContent, "Investigation could not be started");
+  assert.equal(node("run-error").textContent, "Delivery failed");
 });
 
 
@@ -122,6 +131,39 @@ test("lost start response is polled, never automatically resubmitted, and requir
 test("permission revocation clears cached evidence and stops actions", async () => {
   const {page, node} = pageFixture({setup: async () => setup, state: async () => {throw new HunchError("Permission revoked", 403);}});
   await page.refresh(); assert.equal(page.state, null); assert.equal(page.renderedReport, null); assert.equal(node("start").disabled, true);
+});
+
+test("missing backend state allows an explicit fresh investigation without continuing or replacing its report", async () => {
+  const missingId = "11111111-1111-4111-8111-111111111111", acceptedId = "22222222-2222-4222-8222-222222222222";
+  const missing = hunchState({autofix: null, stoopwatch: {state_missing: true, sentry_run_id: missingId, message: "Saved state is unavailable; a new investigation makes new model calls."}});
+  const calls = []; let current = missing;
+  const {page, node} = pageFixture({setup: async () => setup, state: async () => current,
+    start: async body => {calls.push(body); current = state({sentry_run_id: acceptedId, run_id: 20, status: "running"}); return {sentry_run_id: acceptedId};}});
+  page.selectedRun = missingId;
+  await page.refresh();
+  assert.equal(calls.length, 0); assert.equal(node("start").disabled, false); assert.equal(node("start").textContent, "New investigation");
+  assert.equal(node("next-title").textContent, "Start a new investigation");
+  assert.equal(node("run-error").textContent, missing.message); assert.equal(page.renderedReport, null);
+  assert.equal(node("download").hidden, true); assert.equal(node("refine").hidden, true); assert.equal(node("retry").hidden, true);
+  assert.equal(page.selectedRun, missingId);
+  await page.perform("start");
+  assert.deepEqual(calls, [{step: "root_cause", user_context: "Context remains"}]);
+  assert.equal(page.selectedRun, acceptedId); assert.equal(page.awaitingRun, null);
+});
+
+test("missing state does not bypass readiness or write access", async () => {
+  for (const unavailable of [{...setup, ready: false}, {...setup, can_write: false}]) {
+    const {page, node} = pageFixture({setup: async () => unavailable,
+      state: async () => ({state_missing: true, sentry_run_id: "missing", message: "Unavailable"})});
+    await page.refresh(); assert.equal(node("start").disabled, true);
+  }
+});
+
+test("unclassified missing routes and transient failures cannot be mistaken for missing run recovery", async () => {
+  for (const status of [401, 403, 404, 502]) {
+    const {page, node} = pageFixture({setup: async () => setup, state: async () => {throw new HunchError("Cannot read current state", status);}});
+    await page.refresh(); assert.equal(node("start").disabled, true); assert.equal(page.loaded, false);
+  }
 });
 
 test("concurrent refresh callers share one read and settings refresh preserves draft context", async () => {
@@ -276,6 +318,21 @@ test("saved-run transport forwards exact native UUID instead of silently showing
   assert.equal(calls[0], "/native/?mode=explorer&sentry_run_id=c4f417fe-7a90-44d1-a36f-cd15342b0ab1");
 });
 
+test("only a typed missing-state response can recover an explicitly selected run", async () => {
+  const selectedRun = "c4f417fe-7a90-44d1-a36f-cd15342b0ab1", calls = [];
+  let code = "investigation_state_missing";
+  const api = new HunchApi({api: "/native/", selectedRun}, async url => {
+    calls.push(url); return {ok: false, status: 404, json: async () => ({detail: "Saved state is unavailable", code, sentry_run_id: selectedRun})};
+  });
+  assert.deepEqual(await api.state(), {state_missing: true, sentry_run_id: selectedRun, message: "Saved state is unavailable"});
+  assert.equal(calls.length, 1, "Recovery never falls back to another run");
+  code = "investigation_state_mismatch";
+  assert.deepEqual(await api.state(), {state_mismatch: true, sentry_run_id: selectedRun, message: "Saved state is unavailable"});
+  await assert.rejects(api.state({latest: true}), error => error.status === 404);
+  code = "not_found";
+  await assert.rejects(api.state(), error => error.status === 404);
+});
+
 
 test("handoff state stays readable and retries the packaging stage without a new investigation", () => {
   const value = state({current_stage: "handoff", status: "failed"});
@@ -299,4 +356,81 @@ test("lost admission from a saved run checks latest identity without replaying t
   current = acceptedId; await page.refresh();
   assert.equal(page.uncertainStart, null); assert.equal(page.api.selectedRun, acceptedId);
   assert.equal(new URL(replaced).searchParams.get("run"), acceptedId); assert.equal(posts, 1);
+});
+
+
+test("Copy Markdown exports the complete authorized report, including content absent from the visible summary", async () => {
+  const complete = "# Complete hunch.md\n\n## Exact repository pins\ncommit: 123\n\n## Detailed evidence\n" + "Full report evidence. ".repeat(5000);
+  const calls = [], copied = [];
+  const api = new HunchApi({api:"/native/", extras:"/extras/", csrf:"csrf"}, async (url, options) => {
+    calls.push({url, options});
+    return {ok:true, status:200, headers:new Headers({"Content-Type":"text/markdown; charset=utf-8"}), text:async()=>complete};
+  });
+  const {page, node, win} = pageFixture(api);
+  win.navigator = {clipboard:{writeText:async text=>copied.push(text)}};
+  page.render(); await page.perform("copy");
+  assert.deepEqual(copied, [complete]);
+  assert.equal(calls.length, 1); assert.equal(calls[0].url, "/extras/brief/");
+  assert.equal(calls[0].options.method, "POST"); assert.equal(calls[0].options.credentials, "same-origin");
+  assert.equal(calls[0].options.headers["X-CSRFToken"], "csrf");
+  assert.deepEqual(JSON.parse(calls[0].options.body), {run_id:19});
+  assert.equal(node("copy-status").textContent, "Full Markdown report copied.");
+  assert.equal(node("instruction").value, "Context remains");
+});
+
+test("clipboard activation begins immediately but receives data only after the authorized export resolves", async () => {
+  const events = []; let release;
+  const exported = new Promise(resolve=>{release=resolve;});
+  const win = {Blob, ClipboardItem:class {constructor(data) {this.data=data;}}, navigator:{clipboard:{write:async items=>{
+    events.push("clipboard opened"); const blob=await items[0].data["text/plain"];
+    events.push(await blob.text()); assert.equal(blob.type, "text/plain");
+  }}}};
+  const copying = copyMarkdown(win, ()=>{events.push("authorized export requested");return exported;});
+  assert.deepEqual(events, ["clipboard opened"]);
+  await Promise.resolve(); assert.deepEqual(events, ["clipboard opened", "authorized export requested"]);
+  release("# Complete report"); await copying;
+  assert.deepEqual(events, ["clipboard opened", "authorized export requested", "# Complete report"]);
+});
+
+test("clipboard denial preserves download and never reports a successful copy", async () => {
+  const {page, node, win} = pageFixture({brief:async()=>"# Authorized report"});
+  win.navigator={clipboard:{writeText:async()=>{throw new Error("Permission denied");}}};
+  page.render(); await page.perform("copy");
+  assert.match(node("error").textContent, /Allow clipboard access.*Download hunch.md/);
+  assert.equal(node("copy-status").hidden, true); assert.equal(page.copyMessage, "");
+  assert.equal(node("download").disabled, false); assert.equal(page.busy, false);
+});
+
+test("export authorization failure cannot copy cached visible findings", async () => {
+  let writes=0;
+  const denied=new HunchError("Permission revoked",403);
+  const {page, node, win}=pageFixture({brief:async()=>{throw denied;},setup:async()=>setup,state:async()=>{throw denied;}});
+  win.navigator={clipboard:{writeText:async()=>{writes++;}}};
+  page.render(); await page.perform("copy");
+  assert.equal(writes,0); assert.equal(page.state,null); assert.equal(node("copy").hidden,true);
+  assert.equal(page.copyMessage, "");
+});
+
+test("promise-based clipboard path preserves export errors even if the browser also refuses", async () => {
+  const denied=new HunchError("Permission revoked",403);
+  const win={Blob, ClipboardItem:class {constructor(data){this.data=data;}},navigator:{clipboard:{write(){throw new Error("Blocked");}}}};
+  await assert.rejects(copyMarkdown(win,async()=>{throw denied;}),error=>error===denied);
+});
+
+test("copy is available for a prior completed brief during refinement, but not missing state", async () => {
+  const calls=[], copied=[];
+  const {page,node,win}=pageFixture({brief:async run=>{calls.push(run);return "# Previous completed brief";}});
+  win.navigator={clipboard:{writeText:async text=>copied.push(text)}};
+  page.state=state({status:"running",current_stage:"refine"}); page.render();
+  assert.equal(node("copy").disabled,false); assert.equal(node("saved-report").hidden,false);
+  await page.perform("copy"); assert.deepEqual(copied,["# Previous completed brief"]);
+  page.state={state_missing:true,sentry_run_id:"missing",message:"Unavailable"}; page.render();
+  assert.equal(node("copy").hidden,true); await page.perform("copy"); assert.deepEqual(calls,[19]);
+});
+
+test("unsupported clipboard directs the user to download without fetching or false success", async () => {
+  let fetched=false;
+  await assert.rejects(copyMarkdown({},async()=>{fetched=true;return "# Report";}),/Download hunch.md/);
+  assert.equal(fetched,false);
+  assert.match(asset("hunch.html"), /Latest findings<\/h2>.*id="copy"[^>]*>Copy Markdown<\/button>/);
 });

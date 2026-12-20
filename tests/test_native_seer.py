@@ -45,7 +45,8 @@ def service():
         configuration=SimpleNamespace(project=AsyncMock(return_value=SimpleNamespace(profile="fixture", stage_profiles={}))),
         bridge=SimpleNamespace(authorize=AsyncMock(), authorization=AsyncMock(return_value={"can_write": True})),
         store=SimpleNamespace(submit=AsyncMock(return_value=Accepted(1, uuid4(), 1)),
-            read=AsyncMock(), cancel=AsyncMock(), native=SimpleNamespace(scope=AsyncMock(return_value=SCOPE))),
+            read=AsyncMock(), cancel=AsyncMock(), native=SimpleNamespace(scope=AsyncMock(return_value=SCOPE),
+                reference=AsyncMock(return_value=NATIVE["run_uuid"]))),
         workflow=SimpleNamespace(authorize_artifacts=AsyncMock(), export=lambda run: run["artifacts"][run["completed_stage"]]["brief"]),
         activity=Activity(stream=io.StringIO()))
     value.native = NativeSeer(value)
@@ -109,7 +110,7 @@ async def test_native_code_action_prepares_handoff_or_refines_user_feedback(cont
 
 
 def test_native_handoff_contains_exact_brief_and_no_claimed_code_or_pr():
-    run = {"id": 19, "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
+    run = {"id": 19, "sentry_run_id": NATIVE["run_uuid"], "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
         "current_stage": "handoff", "completed_stage": "handoff", "updated_at": "2026-12-19T00:00:00Z",
         "commands": [], "artifacts": {"handoff": {"report": REPORT, "brief": {"content": "markdown"},
             "context": {"organization_slug": "example"}}}}
@@ -159,36 +160,71 @@ async def test_requested_solution_uses_one_completed_report_and_persists_native_
     await store.complete(job, {"report": REPORT, "brief": {"content": "validated brief"}})
     run = await store.read(SCOPE, accepted["run_id"])
     assert run["native_stopping_point"] == "solution" and len(run["commands"]) == 1
-    projected = project_state(run, PRINCIPAL, can_write=True)
+    projected = project_state({**run, "sentry_run_id": str(request.ref)}, PRINCIPAL, can_write=True)
     artifacts = {item["key"]: item["data"] for block in projected["blocks"] for item in block["artifacts"]}
     assert artifacts["root_cause"]["cause"] == REPORT["diagnosis"]
     assert artifacts["solution"]["steps"] == [{"title": "Step 1", "description": "Proposed change"}]
-    assert artifacts["hunch"]["completed_stage"] == "investigate"
+    assert projected["metadata"]["hunch"]["completed_stage"] == "investigate"
     assert projected["metadata"]["stopping_point"] == "solution"
     assert projected["blocks"][-1]["message"]["metadata"]["step"] == "solution"
     assert not projected["repo_pr_states"] and await store.claim("unexpected", 60) is None
 
 
 def test_projection_uses_preserved_artifact_and_truthful_native_report_shapes():
-    run = {"id": 1, "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
+    run = {"id": 1, "sentry_run_id": NATIVE["run_uuid"], "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
         "current_stage": "investigate", "completed_stage": "investigate", "updated_at": "2026-12-19T00:00:00Z",
         "commands": [], "artifacts": {"investigate": {"report": REPORT, "brief": {"content": "markdown"}}}}
     result = project_state(run, PRINCIPAL, can_write=True)
     assert "stoopwatch" not in result
     artifacts = {item["key"]: item["data"] for block in result["blocks"] for item in block["artifacts"]}
-    assert artifacts["hunch"]["can_refine"] and artifacts["hunch"]["report"] == REPORT
+    assert result["metadata"]["hunch"]["can_refine"] and result["metadata"]["hunch"]["report"] == REPORT
+    assert result["metadata"]["sentry_run_id"] == NATIVE["run_uuid"]
+    assert "hunch" not in artifacts
     assert artifacts["root_cause"]["reproduction_steps"] == REPORT["reproduction_steps"]
     assert artifacts["root_cause"]["five_whys"] == []
     assert "solution" not in artifacts and not result["repo_pr_states"]
     assert result["metadata"]["stopping_point"] == "root_cause"
-    assert not project_state(run, PRINCIPAL, can_write=False)["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
+    assert not project_state(run, PRINCIPAL, can_write=False)["metadata"]["hunch"]["can_refine"]
     run["native_delivery_pending"] = True
-    assert not project_state(run, PRINCIPAL, can_write=True)["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
+    assert not project_state(run, PRINCIPAL, can_write=True)["metadata"]["hunch"]["can_refine"]
     run.update(current_stage="refine", completed_stage="refine", native_delivery_pending=False)
     run["artifacts"]["refine"] = {"report": REPORT, "brief": {"content": "refined markdown"}}
     result = project_state(run, PRINCIPAL, can_write=True)
     assert result["metadata"]["stopping_point"] == "solution"
     assert result["blocks"][1]["artifacts"][0]["data"]["steps"] == [{"title": "Step 1", "description": "Proposed change"}]
+
+
+@pytest.mark.parametrize("stage,step,previous", [
+    ("investigate", "root_cause", []),
+    ("refine", "solution", ["root_cause"]),
+    ("handoff", "code_changes", ["root_cause", "solution"]),
+])
+def test_active_reruns_preserve_owned_brief_without_completing_native_section(stage, step, previous):
+    result = {"report": REPORT, "brief": {"content": "Previous completed brief"}}
+    run = {"id": 7, "sentry_run_id": NATIVE["run_uuid"], "scope": SCOPE.model_dump(),
+           "revision": 5, "status": "running", "owner_user_id": 73, "current_stage": stage,
+           "completed_stage": "investigate" if stage == "refine" else "refine" if stage == "handoff" else "handoff",
+           "native_stopping_point": step, "updated_at": "2026-12-19T00:00:00Z", "commands": [],
+           "artifacts": {name: result for name in ("investigate", "refine", "handoff")}}
+    state = project_state(run, PRINCIPAL, can_write=True)
+    assert [block["message"]["metadata"]["step"] for block in state["blocks"]] == [*previous, step]
+    current = state["blocks"][-1]
+    assert current["loading"] and current["message"]["content"] == "Thinking..."
+    assert current["artifacts"] == [] and state["status"] == "processing"
+    assert state["metadata"]["hunch"]["brief_available"]
+    assert state["metadata"]["hunch"]["report"] == REPORT
+    assert not any(item["key"] == "hunch" for block in state["blocks"] for item in block["artifacts"])
+
+
+async def test_missing_native_reference_never_exposes_saved_state():
+    services = service()
+    services.store.native.reference.side_effect = StoopwatchError("not_found", "Reference missing")
+    app = create_app(None, services=services)
+    async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+        response = await post(client, "explorer/state", {"organization_id": 41, "run_id": 1})
+    assert response.status_code == 404
+    services.store.read.assert_not_awaited()
+    services.workflow.authorize_artifacts.assert_not_awaited()
 
 
 async def test_current_read_access_precedes_saved_report_and_brief_scope_is_exact():
@@ -201,7 +237,8 @@ async def test_current_read_access_precedes_saved_report_and_brief_scope_is_exac
         assert response.status_code == 403
         services.store.read.assert_not_awaited()
         services.bridge.authorization.side_effect = None
-        response = await post(client, "explorer/brief", {**SCOPE.model_dump(), "group_id": 72, "run_id": 1})
+        response = await post(client, "explorer/brief", {**SCOPE.model_dump(), "group_id": 72, "run_id": 1,
+                                                       "sentry_run_id": NATIVE["run_uuid"]})
         assert response.status_code == 404
 
 
@@ -264,6 +301,47 @@ async def test_fresh_native_ids_are_js_safe_and_initialized_once_across_replicas
         assert (await restarted.submit(stage(), PRINCIPAL)).run_id == origin + 2
     finally:
         await restarted.close()
+
+
+async def test_fresh_store_reset_does_not_restart_at_prior_service_counters(database):
+    first = Store(database, {"hunch": DEFINITION})
+    try:
+        with patch("stoopwatch.store.secrets.randbelow", return_value=101):
+            await first.open()
+        first_id = (await first.submit(stage(), PRINCIPAL)).run_id
+    finally:
+        await first.close()
+    # A disposable fixture reset stands in for the documented fresh database.
+    # Old Sentry records are independent; they are neither queried nor deleted.
+    async with await AsyncConnection.connect(database) as connection:
+        await connection.execute("DROP SCHEMA stoopwatch CASCADE")
+    fresh = Store(database, {"hunch": DEFINITION})
+    try:
+        with patch("stoopwatch.store.secrets.randbelow", return_value=10001) as seed:
+            await fresh.open()
+        next_id = (await fresh.submit(stage(), PRINCIPAL)).run_id
+        seed.assert_called_once_with(1 << 51)
+        assert next_id != first_id and next_id not in range(1, 7)
+        assert first_id == (1 << 51) + 101 and next_id == (1 << 51) + 10001
+    finally:
+        await fresh.close()
+
+
+async def test_native_state_and_actions_use_persisted_sentry_uuid(store):
+    accepted = await store.submit(stage(), PRINCIPAL, native=NATIVE)
+    services = service()
+    services.store = store
+    app = create_app(None, services=services)
+    async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+        state = (await post(client, "explorer/state", {"organization_id": 41, "run_id": accepted.run_id})).json()["session"]
+        assert state["metadata"]["sentry_run_id"] == NATIVE["run_uuid"]
+        assert {key: state["metadata"][key] for key in SCOPE.model_dump()} == SCOPE.model_dump()
+        wrong = {**SCOPE.model_dump(), "run_id": accepted.run_id, "sentry_run_id": str(uuid4())}
+        assert (await post(client, "explorer/brief", wrong)).status_code == 404
+        cancellation = {**wrong, "payload": {"type": "stop", "request_id": str(uuid4()),
+                                             "expected_revision": accepted.revision}}
+        assert (await post(client, "explorer/update", cancellation)).status_code == 404
+        assert (await store.read(SCOPE, accepted.run_id))["status"] == "queued"
 
 
 def stage(**values):
@@ -366,7 +444,7 @@ async def test_native_cancel_after_project_disabled_preserves_access_owner_and_l
     services.store = store
     services.configuration.project.side_effect = StoopwatchError("forbidden", "Project disabled")
     app = create_app(None, services=services)
-    payload = {**SCOPE.model_dump(), "run_id": accepted.run_id,
+    payload = {**SCOPE.model_dump(), "run_id": accepted.run_id, "sentry_run_id": NATIVE["run_uuid"],
         "payload": {"type": "stop", "request_id": str(uuid4()), "expected_revision": run["revision"]}}
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
         other = PRINCIPAL.model_copy(update={"actor": Actor(type="user", id=74)})
@@ -376,7 +454,7 @@ async def test_native_cancel_after_project_disabled_preserves_access_owner_and_l
         services.bridge.authorize.side_effect = None
         state = await post(client, "explorer/state", {"organization_id": 41, "run_id": accepted.run_id})
         assert state.status_code == 200
-        metadata = state.json()["session"]["blocks"][-1]["artifacts"][0]["data"]
+        metadata = state.json()["session"]["metadata"]["hunch"]
         assert metadata["can_cancel"] and not metadata["can_refine"] and metadata["report"] is None
         response = await post(client, "explorer/update", payload)
         assert response.status_code == 200 and response.json()["cancelled"]
@@ -411,7 +489,7 @@ async def test_native_http_sequence_preserves_mirror_and_deduplicates_refinement
         await finish()
         assert bridge.native_callback.call_args_list[0].args[2]["run_uuid"] == initial["ref"]
         state = (await post(client, "explorer/state", {"organization_id": 41, "run_id": run_id})).json()["session"]
-        metadata = state["blocks"][-1]["artifacts"][0]["data"]
+        metadata = state["metadata"]["hunch"]
         assert metadata["can_refine"] and metadata["brief_available"]
         continuation = {**initial, "payload": {**initial["payload"], "step": "solution", "existing_run_id": run_id,
             "user_context": "Consider the existing tests", "hunch_request_id": str(uuid4()),
@@ -426,7 +504,7 @@ async def test_native_http_sequence_preserves_mirror_and_deduplicates_refinement
         assert (await post(client, "agent/feature/run", continuation)).json() == first.json()
         state = (await post(client, "explorer/state", {"organization_id": 41, "run_id": run_id})).json()["session"]
         assert state["metadata"]["stopping_point"] == "solution"
-        metadata = state["blocks"][-1]["artifacts"][0]["data"]
+        metadata = state["metadata"]["hunch"]
         assert metadata["can_refine"]
         # The same guidance is new intentional work when the UI supplies a new
         # request ID and current revision; retries keep their original identity.

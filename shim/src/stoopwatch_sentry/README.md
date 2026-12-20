@@ -1,6 +1,6 @@
 # Sentry integration for Hunch
 
-The **0.6.0a1** shim works with the matching backend and **stock Sentry 26.11.0**.
+The **0.6.0a2** shim works with the matching backend and **stock Sentry 26.11.0**.
 Install its separate wheel and supplemental configuration; no Sentry source,
 compiled assets, templates or imported runtime functions are modified. Follow the
 [installation guide](../../../deploy/sentry/README.md). Stoopwatch is independent

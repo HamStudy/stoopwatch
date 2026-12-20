@@ -19,12 +19,12 @@ API = "/api/0/organizations/4512603652161536/issues/12/summarize/"
 
 
 def saved_state():
-    return {"autofix": {"run_id": 71, "status": "completed", "blocks": [{"artifacts": [{"key": "hunch", "data": {
+    return {"autofix": {"run_id": 71, "status": "completed", "blocks": [], "stoopwatch": {
         "scope": {"organization_id": 4512603652161536, "project_id": 4, "group_id": 12},
         "revision": 3, "report": {"summary": "The client retried a declined payment.",
             "diagnosis": "The resolver propagates the provider decline as an internal error.",
             "confidence": "likely", "status": "ready"},
-    }}]}]}}
+    }}}
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +80,7 @@ def test_requested_event_is_not_falsely_bound_to_issue_report():
 
 
 def test_specific_inspected_event_is_summarized_but_newer_event_is_never_relabelled():
-    host.backend["autofix"]["blocks"][0]["artifacts"][0]["data"]["event_id"] = "a" * 32
+    host.backend["autofix"]["stoopwatch"]["event_id"] = "a" * 32
     for requested in (None, "a" * 32, "A" * 32):
         body = {"event_id": requested} if requested else {}
         value = Client().post(API, body, content_type="application/json").json()
@@ -94,7 +94,7 @@ def test_specific_inspected_event_is_summarized_but_newer_event_is_never_relabel
 
 @pytest.mark.parametrize("identity", [12, "invalid", {"id": "a" * 32}])
 def test_malformed_saved_event_identity_is_not_accepted(identity):
-    host.backend["autofix"]["blocks"][0]["artifacts"][0]["data"]["event_id"] = identity
+    host.backend["autofix"]["stoopwatch"]["event_id"] = identity
     assert Client().post(API, {}, content_type="application/json").status_code == 502
 
 
@@ -121,7 +121,7 @@ def test_bad_summary_body_is_a_clean_client_error(body):
 
 def test_cross_issue_report_is_never_exposed():
     state = saved_state()
-    state["autofix"]["blocks"][0]["artifacts"][0]["data"]["scope"]["group_id"] = 99
+    state["autofix"]["stoopwatch"]["scope"]["group_id"] = 99
     with pytest.raises(NotFound):
         issue_summary(host.group, state)
 

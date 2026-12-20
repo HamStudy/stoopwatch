@@ -187,11 +187,18 @@ def test_native_read_reports_unacknowledged_mirror_instead_of_losing_run(monkeyp
     module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
            SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
     result = read(SimpleNamespace(user=object(), GET={}), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
-    assert result["autofix"]["sentry_run_id"] == str(run.uuid)
-    assert result["autofix"]["run_id"] == state_id
-    assert result["autofix"]["status"] == ("error" if failed else "processing")
-    assert result["autofix"]["stoopwatch"]["mirror_pending"] is not failed
-    assert result["autofix"]["stoopwatch"]["mirror_failed"] is failed
+    if failed:
+        # Stock Sentry renders its new-analysis action only when no usable run
+        # is returned. The owned client preserves the exact failure identity.
+        assert result["autofix"] is None
+        assert result["stoopwatch"]["sentry_run_id"] == str(run.uuid)
+        assert result["stoopwatch"]["mirror_failed"] is True
+        assert "revision" not in result["stoopwatch"]
+    else:
+        assert result["autofix"]["sentry_run_id"] == str(run.uuid)
+        assert result["autofix"]["run_id"] == state_id
+        assert result["autofix"]["status"] == "processing"
+        assert result["autofix"]["stoopwatch"]["mirror_pending"] is True
     assert "run__seer_run_state_id__isnull" not in query.filter.call_args.kwargs
     fetch.assert_not_called()
 
@@ -214,3 +221,28 @@ def test_native_read_includes_native_callers_without_a_service_discriminator(mon
     assert result["autofix"]["stoopwatch"]["mirror_pending"]
     assert query.filter.call_args.kwargs == {"run__organization_id": 11, "source": "autofix", "group_id": 12, "project_id": 4}
     fetch.assert_not_called()
+
+
+def test_run_export_and_cancel_use_authorized_mirror_uuid_without_reading_saved_evidence(monkeypatch):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from rest_framework.exceptions import NotFound, PermissionDenied
+
+    permission_error = type("SeerPermissionError", (Exception,), {})
+    native_uuid = uuid4()
+    require = Mock(return_value=SimpleNamespace(run=SimpleNamespace(uuid=native_uuid)))
+    module(monkeypatch, "sentry.seer.models", SeerPermissionError=permission_error)
+    module(monkeypatch, "sentry.seer.autofix.feature.dispatch", require_autofix_run_for_group=require)
+    host = SentryHost.__new__(SentryHost)
+    host.can_write_issue = Mock(return_value=True)
+    request, group = SimpleNamespace(), SimpleNamespace()
+    assert host.authorize_native_run(request, group, 19) == str(native_uuid)
+    assert host.authorize_native_run(request, group, 19, write=True) == str(native_uuid)
+    require.assert_called_with(group, 19, sources=("autofix",))
+    host.can_write_issue.return_value = False
+    with pytest.raises(PermissionDenied):
+        host.authorize_native_run(request, group, 19, write=True)
+    require.side_effect = permission_error()
+    with pytest.raises(NotFound):
+        host.authorize_native_run(request, group, 19)

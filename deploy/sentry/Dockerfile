@@ -14,6 +14,6 @@ RUN set -eu; \
 FROM ${SENTRY_IMAGE}
 ARG SENTRY_SITE_PACKAGES=/.venv/lib/python3.13/site-packages
 COPY --from=shim-install /tmp/stoopwatch-site-packages/ ${SENTRY_SITE_PACKAGES}/
-RUN python3 -c "from importlib.metadata import version; from importlib.resources import files; assert version('stoopwatch-sentry-shim') == '0.6.0a1'; assert all(files('stoopwatch_sentry').joinpath(name).is_file() for name in ('settings.html', 'hunch.html', 'hunch.js', 'launcher.js', 'launcher-module.js'))"
+RUN python3 -c "from importlib.metadata import version; from importlib.resources import files; assert version('stoopwatch-sentry-shim') == '0.6.0a2'; assert all(files('stoopwatch_sentry').joinpath(name).is_file() for name in ('settings.html', 'hunch.html', 'hunch.js', 'launcher.js', 'launcher-module.js'))"
 # Inherit USER, ENTRYPOINT, CMD, environment, working directory and volumes.
 # Supply the supplemental configuration through the deployment's existing config.

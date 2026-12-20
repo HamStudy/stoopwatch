@@ -19,8 +19,10 @@ The external implementation agent owns edits, check execution and publication.
   transport, mirror and state primitives. It adds no Sentry tables.
 - **Native protocol adapter:** translates Autofix root-cause/solution requests to
   Hunch investigate/refine, and projects validated reports into native artifacts.
-  An additional Hunch artifact carries truthful progress, report and available
-  actions. Native code/PR/agent requests prepare a deterministic handoff; added
+  Hunch metadata carries progress, report and available actions separately from
+  native result artifacts. Active stages use the native processing sentinel;
+  completed artifacts appear only when that stage is finished. Native code/PR/agent
+  requests prepare a deterministic handoff; added
   retry guidance triggers refinement first. They do not edit source, publish a
   change or launch an external agent.
 - **Shared service:** validated configuration, signed ingress, activity reporting,
@@ -55,6 +57,9 @@ command inputs, checkpoints and completed artifacts. Transactional claims and
 lease fencing support multiple workers/pods. Native Sentry UUIDs bind run mirrors;
 command UUIDs deduplicate individual refinements into that same queue. There is
 no second agent execution engine.
+State reads and actions bind the persisted Sentry UUID and issue scope as well as
+the numeric backend ID. Missing or mismatched latest state allows an explicit new
+investigation; selecting missing history never substitutes another run.
 Fresh databases initialize a randomized JavaScript-safe run-ID sequence instead
 of restarting at 1 and colliding with Sentry's retained native run history. The
 database owns that sequence; replicas and restarts never reseed it.

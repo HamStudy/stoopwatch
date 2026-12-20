@@ -1,7 +1,7 @@
-import {ProfileDraft, ProjectDraft, SettingsApi, FormError, clone, matching, fieldId, jsonObject, present, probePayload, connectionNeedsAttention, projectDraftAfterSelection} from "./settings-model.js";
+import {ProfileDraft, ProjectDraft, SettingsApi, FormError, clone, matching, fieldId, jsonObject, present, probePayload, connectionNeedsAttention, projectDraftAfterSelection, matchingModel, modelDetailsMode, hasModelLimits} from "./settings-model.js";
 
 const scalarFields = {model: "model", base_url: "base-url", api_mode: "api-mode", auth_mode: "auth-mode",
-  catalog_provider: "catalog-provider-override", catalog_model: "catalog-model", context_window: "context-window",
+  context_window: "context-window",
   output_limit: "output-limit", max_output_tokens: "max-output-tokens", max_iterations: "max-iterations",
   timeout_seconds: "timeout-seconds", output_validation_retries: "output-validation-retries"};
 const numeric = new Set(["context_window", "output_limit", "max_output_tokens", "max_iterations", "timeout_seconds", "output_validation_retries"]);
@@ -53,7 +53,9 @@ export class SettingsPage {
       const value = event.target.value;
       if (!this.draft || value === this.draft.profile.provider) return;
       if (!this.guard("Changing provider resets this profile's model, credentials and provider-specific settings. Continue?", !!this.draft.profile.model || this.draft.stored.size > 0 || Object.keys(this.draft.credentials).length > 0)) { event.target.value = this.draft.profile.provider; return; }
-      this.draft.changeProvider(value); this.custom = this.draft.provider?.catalog_selection_sets_model === false; this.renderDraft(); this.fetchCatalog(); this.changed();
+      this.draft.changeProvider(value); this.metadataMode = modelDetailsMode(this.draft.profile, this.draft.provider);
+      this.custom = this.draft.provider?.catalog_selection_sets_model === false; this.modelChoiceTouched = false;
+      this.renderDraft(); this.fetchCatalog(); this.changed();
     });
     this.on("auth-mode", "change", event => {
       const value = event.target.value;
@@ -62,22 +64,27 @@ export class SettingsPage {
     });
     this.on("reset-endpoint", "click", () => { this.el("base-url").value = this.draft.provider?.default_base_url || ""; this.collectModel(); this.changed(); });
     this.on("catalog-mode", "click", () => this.setCustom(false)); this.on("custom-mode", "click", () => this.setCustom(true));
+    this.on("model-details-source", "change", event => {
+      this.metadataMode = event.target.value; this.draft.setModelDetailsMode(this.metadataMode);
+      for (const key of ["context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
+      this.renderCatalog(); this.renderCapabilities(this.selectedModel()); this.changed();
+    });
     this.on("model-search", "input", () => this.renderCatalog());
     this.on("catalog-provider", "change", event => this.fetchCatalog({source: event.target.value}));
     this.on("refresh-catalog", "click", () => this.fetchCatalog({source: this.el("catalog-provider").value, refresh: true}));
     this.on("model-picker", "change", event => {
       const model = this.catalog?.models.find(item => this.modelKey(item) === event.target.value); if (!model) return;
-      this.draft.selectModel(model);
+      this.draft.selectModel(model, {preserveIdentifier: this.custom});
       this.renderProfileName();
-      for (const key of ["model", "catalog_provider", "catalog_model", "context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
-      this.clearErrors(); this.renderCapabilities(model); this.changed();
+      for (const key of ["model", "context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
+      this.clearErrors(); this.renderModelDetails(); this.renderCapabilities(model); this.changed();
     });
     this.on("model-form", "input", event => {
-      if (["provider-search", "model-search", "provider", "auth-mode", "model-picker", "catalog-provider", "test-timeout", "test-iterations"].includes(event.target.id)) return;
-      this.collectModel(); this.changed();
+      if (["provider-search", "model-search", "provider", "auth-mode", "model-picker", "catalog-provider", "model-details-source", "test-timeout", "test-iterations"].includes(event.target.id)) return;
+      this.collectModel(); this.renderModelDetails(); this.renderCapabilities(this.selectedModel()); this.changed();
     });
     this.on("model-form", "change", event => {
-      if (["provider", "auth-mode", "model-picker", "catalog-provider"].includes(event.target.id) || event.target.dataset.credentialClear) return;
+      if (["provider", "auth-mode", "model-picker", "catalog-provider", "model-details-source"].includes(event.target.id) || event.target.dataset.credentialClear) return;
       this.collectModel(); this.changed();
     });
     this.on("model-form", "submit", event => { event.preventDefault(); this.saveProfile(); });
@@ -196,9 +203,9 @@ export class SettingsPage {
   }
   openProfile(name) {
     this.draft = new ProfileDraft(this.setup.providers, this.profiles.find(row => row.name === name), this.profiles.map(row => row.name));
-    this.invalidModelJSON = false; this.custom = !!this.draft.profile.model && !this.draft.profile.catalog_model || this.draft.provider?.catalog_selection_sets_model === false;
-    this.el("profile-name-details").open = false;
-    this.el("capacity-details").open = !!(this.custom && this.draft.profile.model && !this.draft.profile.catalog_model || this.draft.profile.context_window || this.draft.profile.output_limit);
+    this.metadataMode = modelDetailsMode(this.draft.profile, this.draft.provider);
+    this.invalidModelJSON = false; this.modelChoiceTouched = false;
+    this.custom = this.metadataMode !== "auto" || !!this.draft.profile.model && !this.draft.profile.catalog_model;
     this.catalog = null; this.el("provider-search").value = ""; this.el("model-search").value = "";
     this.clearErrors(); this.el("test-result").hidden = true; this.renderProfileList(); this.renderDraft(); this.fetchCatalog(); this.permissions();
   }
@@ -207,11 +214,12 @@ export class SettingsPage {
     const rows = matching(this.setup.providers, this.el("provider-search").value, ["id", "label", "description"]);
     for (const provider of this.setup.providers) if (rows.includes(provider) || provider.id === current) this.option(select, provider.id, provider.label + (!provider.available ? " · unavailable" : ""), !provider.available);
     select.value = current;
-    const unavailable = rows.filter(provider => !provider.available), reasons = this.el("unavailable-providers");
+    const search = this.el("provider-search").value.trim();
+    const unavailable = rows.filter(provider => !provider.available && (search || provider.id === current)), reasons = this.el("unavailable-providers");
     reasons.hidden = !unavailable.length; reasons.replaceChildren();
     if (unavailable.length) {
       const details = this.node("details"), summary = this.node("summary", `Why ${unavailable.length === 1 ? "this provider is" : "these providers are"} unavailable`);
-      details.open = !!this.el("provider-search").value;
+      details.open = !!search || unavailable.some(provider => provider.id === current);
       details.append(summary);
       for (const provider of unavailable) details.append(this.node("p", `${provider.label}: ${provider.unavailable_reason}`, {class: "help"}));
       reasons.append(details);
@@ -236,13 +244,14 @@ export class SettingsPage {
     this.el("endpoint-help").textContent = provider?.default_base_url ? `Provider default: ${provider.default_base_url}` : "Use the API base URL for this deployment. Credentials belong in the fields below.";
     this.el("reset-endpoint").disabled = !provider?.default_base_url;
     this.el("connection-details").open = connectionNeedsAttention(profile, provider);
-    this.el("custom-model-help").textContent = `${provider?.model_help || "The identifier sent to the provider."} For an unlisted model, supply its documented capacities below.`;
+    this.el("custom-model-help").textContent = provider?.model_help || "The exact model or deployment ID accepted by your endpoint. Hunch looks up recognized models automatically.";
     const label = this.app.querySelector('label[for="model"]'); label.textContent = provider?.model_label || "Model ID";
     this.renderFields("provider-options", provider?.option_fields || [], profile.provider_options, "option", "profile.provider_options");
     this.renderFields("generation-settings", provider?.setting_fields || [], profile.settings, "setting", "profile.settings");
     const regular = new Set(provider?.setting_fields.map(field => field.name));
     this.el("model-settings").value = JSON.stringify(Object.fromEntries(Object.entries(profile.settings || {}).filter(([key]) => !regular.has(key))), null, 2);
     this.el("sdk-profile").value = JSON.stringify(profile.sdk_profile || {}, null, 2);
+    this.el("sdk-details").open = Object.keys(profile.sdk_profile || {}).length > 0 || Object.keys(profile.settings || {}).some(key => !regular.has(key));
     this.el("behavior-details").open = Object.keys(profile.settings || {}).length > 0 || Object.keys(profile.sdk_profile || {}).length > 0 ||
       ["max_output_tokens", "max_iterations", "timeout_seconds"].some(key => present(profile[key])) ||
       present(profile.output_validation_retries) && profile.output_validation_retries !== 2;
@@ -298,10 +307,39 @@ export class SettingsPage {
     this.el("credential-notice").textContent = auth?.fields.length ? "Leave a stored credential blank to keep it. New values replace it only when you save; tests use the unsaved values." : "This provider configuration does not use stored credentials.";
   }
   setCustom(custom, user = true) {
-    this.custom = custom; this.el("catalog-mode").setAttribute("aria-pressed", String(!custom)); this.el("custom-mode").setAttribute("aria-pressed", String(custom));
-    this.el("catalog-controls").hidden = custom;
-    this.el("custom-model-controls").hidden = !custom && this.draft?.provider?.catalog_selection_sets_model !== false;
-    if (custom && user) { this.el("model").focus(); if (!this.draft?.profile.catalog_model) this.el("capacity-details").open = true; }
+    if (user) this.modelChoiceTouched = true;
+    this.custom = custom || this.draft?.provider?.catalog_selection_sets_model === false;
+    if (user && !this.custom) {
+      const model = this.selectedModel();
+      this.metadataMode = "auto";
+      if (model) this.draft.selectModel(model);
+      else this.draft.setModelDetailsMode("auto");
+      for (const key of ["model", "context_window", "output_limit"]) this.el(scalarFields[key]).value = this.draft.profile[key] ?? "";
+      this.renderProfileName(); this.changed();
+    }
+    this.renderModelDetails();
+    if (this.custom && user) this.el("model").focus();
+  }
+  selectedModel() {
+    return this.metadataMode === "manual" ? null : matchingModel(this.draft?.profile || {}, this.catalog?.models);
+  }
+  renderModelDetails() {
+    const profile = this.draft?.profile || {}, alias = this.draft?.provider?.catalog_selection_sets_model === false;
+    const custom = this.custom || alias, metadataMode = this.metadataMode || "auto";
+    this.el("catalog-mode").setAttribute("aria-pressed", String(!custom)); this.el("custom-mode").setAttribute("aria-pressed", String(custom));
+    this.el("catalog-mode").hidden = alias; this.el("custom-mode").hidden = alias;
+    this.el("custom-model-controls").hidden = !custom;
+    this.el("model-details-options").hidden = Boolean(!custom || !alias && metadataMode === "auto" && !profile.model);
+    this.el("model-details-help").textContent = metadataMode === "auto" && hasModelLimits(this.selectedModel())
+      ? "This model was recognized automatically. Change this only if your deployment uses different limits."
+      : "For a deployment alias, choose its underlying model. For an unlisted model, use the limits published by its provider.";
+    this.el("model-details-source").value = metadataMode;
+    this.el("manual-model-limits").hidden = !custom || metadataMode !== "manual";
+    this.el("catalog-controls").hidden = custom && metadataMode !== "catalog";
+    this.el("model-search-label").textContent = custom ? "Find the underlying model" : "Find a model";
+    this.el("model-picker-label").textContent = custom ? "Underlying model" : "Available models";
+    this.el("catalog-provider-field").hidden = !(this.catalog?.catalog_providers?.length > 1 &&
+      (custom && metadataMode === "catalog" || !this.draft?.provider?.catalog_ids?.length));
   }
   modelKey(row) { return `${row.catalog_provider}/${row.catalog_model || row.id}`; }
   async fetchCatalog({source = "", refresh = false} = {}) {
@@ -315,23 +353,27 @@ export class SettingsPage {
       if (sequence !== this.catalogSequence) return;
       this.catalog = result;
       const select = this.el("catalog-provider"), current = source;
-      select.replaceChildren(); this.option(select, "", "Provider catalog");
+      select.replaceChildren(); this.option(select, "", "All available for this provider");
       for (const source of result.catalog_providers || []) this.option(select, source.id, source.name);
       select.value = (result.catalog_providers || []).some(source => source.id === current) ? current : "";
-    } catch (error) { if (sequence !== this.catalogSequence) return; this.catalog = {models: [], available: false, warning: "The model catalog could not be reached. Retry, or enter a custom model ID and its documented capacities."}; }
+    } catch (error) { if (sequence !== this.catalogSequence) return; this.catalog = {models: [], available: false, warning: "The model list could not be reached. Refresh to retry, or use a custom ID and documented limits."}; }
     finally {
-      if (sequence === this.catalogSequence) { this.catalogBusy = false; this.renderCatalog(); const model = this.catalog?.models.find(item => (item.catalog_model || item.id) === (this.draft.profile.catalog_model || this.draft.profile.model) && (!this.draft.profile.catalog_provider || item.catalog_provider === this.draft.profile.catalog_provider)); this.renderCapabilities(model); }
+      if (sequence === this.catalogSequence) {
+        this.catalogBusy = false; const model = this.selectedModel();
+        if (hasModelLimits(model) && !this.modelChoiceTouched && this.metadataMode === "auto") this.custom = false;
+        this.renderCatalog(); this.renderCapabilities(model);
+      }
     }
   }
   renderCatalog() {
     const picker = this.el("model-picker"); picker.replaceChildren();
     const models = matching(this.catalog?.models || [], this.el("model-search").value, ["id", "name"]).filter(row => !this.el("catalog-provider").value || row.catalog_provider === this.el("catalog-provider").value);
     for (const model of models) this.option(picker, this.modelKey(model), `${model.name || model.id}${model.tool_call === false ? " · no tool calling" : model.tool_call ? " · tools" : " · tools unconfirmed"}`, model.tool_call === false);
-    const selected = this.catalog?.models.find(item => (item.catalog_model || item.id) === (this.draft?.profile.catalog_model || this.draft?.profile.model) && (!this.draft?.profile.catalog_provider || item.catalog_provider === this.draft.profile.catalog_provider));
+    const selected = this.selectedModel();
     picker.value = selected ? this.modelKey(selected) : "";
-    this.el("catalog-status").textContent = this.catalogBusy ? "Loading model catalog…" : models.length ? `${models.length} models · ${this.catalog?.source || "provider catalog"}` : this.catalog?.available === false ? "Catalog unavailable. Custom models are still supported." : "No matching models. Try another search or use a custom model ID.";
+    this.el("catalog-status").textContent = this.catalogBusy ? "Loading models…" : models.length ? `${models.length} ${models.length === 1 ? "model" : "models"}` : this.catalog?.available === false ? "Model list unavailable. Refresh to retry." : "No matching models. Try another search or use a custom ID.";
     this.el("catalog-warning").hidden = !this.catalog?.warning; this.el("catalog-warning").textContent = this.catalog?.warning || "";
-    this.el("catalog-provider-field").hidden = (this.catalog?.catalog_providers?.length || 0) < 2;
+    this.renderModelDetails();
     this.catalogPermissions();
   }
   catalogPermissions() {
@@ -342,7 +384,8 @@ export class SettingsPage {
     const profile = this.draft?.profile;
     this.el("model-capabilities").hidden = !model && !profile?.model;
     this.el("selected-model-name").textContent = model?.name || profile?.model || "";
-    this.el("selected-model-id").textContent = model ? `${model.catalog_provider || "Catalog"} / ${model.catalog_model || model.id || profile.model}` : "Custom model · capacities must be documented or catalog-mapped";
+    this.el("selected-model-id").textContent = model ? (this.custom && this.metadataMode === "catalog" ? `Limits from ${model.name || model.id}` : "Model details detected automatically")
+      : this.metadataMode === "manual" ? "Using the limits you provided" : this.catalogBusy ? "Looking up model details…" : "Model details could not be detected. Choose its underlying model or enter the published limits.";
     const support = model?.tool_call ?? model?.tools;
     this.el("tool-support").textContent = support === true ? "Tool calling" : support === false ? "No tool calling" : "Tools not verified";
     this.el("tool-support").className = `pill ${support === true ? "pill-success" : support === false ? "pill-error" : "pill-warning"}`;
@@ -354,11 +397,26 @@ export class SettingsPage {
     if (!this.draft || this.draft.deployment) return;
     this.draft.name = this.el("model-name").value;
     const profile = this.draft.profile;
+    const previousModel = profile.model;
     for (const [key, id] of Object.entries(scalarFields)) {
+      if (["context_window", "output_limit"].includes(key) && (!this.custom || this.metadataMode !== "manual")) continue;
       const value = this.el(id).value.trim();
       if (value) profile[key] = numeric.has(key) ? Number(value) : value; else delete profile[key];
     }
     profile.model ||= "";
+    if (previousModel !== profile.model) {
+      this.modelChoiceTouched = true;
+      if (this.metadataMode === "auto") this.draft.setModelDetailsMode("auto");
+    }
+    if (this.custom && this.metadataMode === "manual") this.draft.setModelDetailsMode("manual");
+    if (strict && this.custom) {
+      const errors = {};
+      if (this.metadataMode === "catalog" && !profile.catalog_model) errors["profile.catalog_model"] = "Choose the underlying model from the list.";
+      if (this.metadataMode === "manual") for (const [key, label] of [["context_window", "context window"], ["output_limit", "maximum response"]]) {
+        if (!present(profile[key])) errors[`profile.${key}`] = `Enter the ${label} published by your provider.`;
+      }
+      if (Object.keys(errors).length) throw new FormError("Complete the custom model details.", errors);
+    }
     try {
       const extra = jsonObject(this.el("model-settings").value, "profile.settings");
       const duplicate = (this.draft.provider?.setting_fields || []).find(field => Object.hasOwn(extra, field.name));

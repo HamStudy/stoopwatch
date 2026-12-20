@@ -16,12 +16,13 @@ Use **Models & credentials** to create a reusable organization profile:
 
 1. Search for a provider. Its form supplies the appropriate endpoint, API mode,
    credentials and connection options.
-2. Browse or search the model catalog. Entries show context/output capacities
-   and tool support. Use **Custom model ID** for local models, deployment names,
+2. Browse or search the model list. Detected limits and tool support are shown as
+   information; ordinary setup has no editable capacity or catalog-ID fields.
+   Use **Use a custom ID** for local models, deployment names,
    inference-profile IDs and other identifiers not listed in the catalog.
 3. Enter credentials. Ordinary hosted models need only provider, model and
    credentials; the profile name is suggested automatically. Optional endpoint,
-   generation and budget controls are under **Advanced settings**. Required cloud
+   generation and budget controls are under **Advanced options**. Required cloud
    options remain visible when the selected provider needs them.
 4. Use **Check configuration** for nonbillable validation, or explicitly confirm
    **Test connection & tools** for a real, billable tool-calling round trip.
@@ -71,6 +72,13 @@ local snapshot until refreshed. A custom model can map to a catalog entry or
 supply its documented context and output capacities. There is no guessed capacity fallback. Azure's deployment
 name remains separate from its underlying catalog model. Catalog failures are
 visible, and custom configuration remains available while the catalog is offline.
+
+Custom IDs are looked up automatically when recognized. For an alias or unknown
+model, choose its underlying model from the list, or choose **Enter documented
+limits** and enter the provider's context/response limits. Manual mode removes
+catalog dependencies; these fields describe model capabilities, not Hunch budgets.
+The UI never asks you to type catalog provider/model IDs. Azure's request deployment
+name is preserved when selecting its underlying model.
 
 Profiles created here belong to the current organization. Profiles supplied in
 the deployment JSON are visible but read-only and cannot be shadowed by UI names.
@@ -173,10 +181,11 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Release and popup behavior
 
-Use matching **0.6.0a1** backend and shim wheels with stock Sentry **26.11.0**
+Use matching **0.6.0a2** backend and shim wheels with stock Sentry **26.11.0**
 and the supplemental configuration. No Sentry source patch or frontend rebuild
-is required. Store schema 3 and model-configuration schema 2 are required; older stores
-are rejected without migration. Use a fresh Stoopwatch database. There is no legacy credential envelope or
+is required. Store schema 3 and model-configuration schema 2 are required; existing
+schema-3 stores can be reused. Older schemas are rejected without migration and
+need a fresh Stoopwatch database. There is no legacy credential envelope or
 top-level `api_key` alias. All replicas must use the same release, configuration
 and encryption key.
 
@@ -197,8 +206,18 @@ the composed server route; it does not depend on button wording or page markup.
 Selecting a recent investigation opens that exact saved run in Hunch tools. The
 native Autofix tab displays the issue's latest run; historical selection is kept
 in the owned page and sent as the native run UUID on each state request. Starting
-a new investigation changes that selection explicitly. A missing or inaccessible
-saved run returns an error rather than silently displaying a different run.
+a new investigation changes that selection explicitly. A saved run with missing
+backend state is explicitly marked unavailable rather than silently displaying a
+different run. **New investigation** remains available when current setup and
+permissions allow it. The latest native Autofix view also permits a fresh start
+when its backend state is gone; no Sentry row deletion is required.
+Permission failures and service outages remain errors, not permission to start
+another run.
+
+**Copy Markdown** beside **Latest findings** copies the complete authorized
+`hunch.md` export, including evidence and verification details. Download returns
+the same Markdown. Both can use the previous completed brief during refinement
+and recheck current access. If the browser denies clipboard access, use Download.
 
 For source-map setup, open **Self-hosted diagnostics** in the Hunch panel before
 using Sentry's **Unminify Code** action. The AI-enabled document's scoped browser

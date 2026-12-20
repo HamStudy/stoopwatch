@@ -49,8 +49,19 @@ An `emptyDir` survives container restarts within the same pod; it needs no PVC.
 
 History deletion protects queued/running work, pending callbacks and unresolved
 dead letters. It removes Stoopwatch run/command data and unreferenced snapshots.
-Sentry-owned run mirrors remain in Sentry; opening an expired run reports missing
-service state. No Sentry database rows are rewritten by retention.
+Sentry-owned run mirrors remain in Sentry. An unavailable latest run leaves native
+**Start Analysis** and Hunch's **New investigation** available. Selecting an expired
+historical run shows that exact run as unavailable, never a replacement report.
+No Sentry database rows are rewritten by retention, and manual deletion is not
+required to investigate again.
+
+Schema-3 databases can be reused by matching 0.6.0a2 backend/shim packages. If an
+older schema requires replacement, stop all backend replicas before replacing
+the database or schema; active workers cannot operate against dropped tables.
+Existing Sentry mirrors can remain. Fresh stores use a randomized JavaScript-safe
+sequence origin, initialized once under a database lock; restarts do not reseed
+it. Native UUID and scope checks prevent a reused numeric ID from selecting a
+different run. Resetting the store discards its reports and UI-managed settings.
 
 ## Callback settlement
 
@@ -116,7 +127,7 @@ console-only. Argument errors print usage.
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.6.0a1
+STOOPWATCH_RELEASE=stoopwatch@0.6.0a2
 ```
 
 The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also

@@ -75,7 +75,7 @@ class Fixture:
         if self.initial == "readonly":
             value.update(can_cancel=False, can_refine=False)
         return {"autofix": {"run_id": self.run_id, "sentry_run_id": f"fixture-{self.run_id}",
-            "blocks": [{"artifacts": [{"key": "hunch", "data": value}]}]}}
+            "blocks": [], "stoopwatch": value}}
 
 
 def handler_for(fixture):

@@ -1,6 +1,6 @@
 # Install Stoopwatch alongside stock Sentry
 
-Use matching **0.6.0a1** backend and shim wheels with **Sentry 26.11.0**. No Sentry
+Use matching **0.6.0a2** backend and shim wheels with **Sentry 26.11.0**. No Sentry
 source edits, compiled-asset replacement, frontend build or runtime monkey-patch
 is part of this installation.
 
@@ -130,8 +130,10 @@ need not be separate Kubernetes secrets. Database/signing/encryption/SCM keys
 remain infrastructure secrets. Monitoring uses `STOOPWATCH_ERROR_DSN`,
 `STOOPWATCH_ENVIRONMENT` and `STOOPWATCH_RELEASE` environment variables.
 
-Store schema **3** and configuration schema **2** are required. Older stores are
-rejected without migration or data deletion; provision a fresh Stoopwatch database. There are no legacy HTTP or
+Store schema **3** and configuration schema **2** are required. Existing schema-3
+stores can be reused. Older schemas are rejected without migration or data
+deletion; provision a fresh Stoopwatch database after stopping its backend workers.
+Sentry's old run records need not be deleted. There are no legacy HTTP or
 credential adapters; use matching application versions across all replicas.
 
 ## Verify the integration

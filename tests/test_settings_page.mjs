@@ -4,11 +4,11 @@ import {test} from "node:test";
 
 const modelSource = readFileSync(new URL("../shim/src/stoopwatch_sentry/settings-model.js", import.meta.url), "utf8");
 const modelUrl = `data:text/javascript;base64,${Buffer.from(modelSource + "\n//# sourceURL=settings-model.js").toString("base64")}`;
-const {ProfileDraft, ProjectDraft, SettingsApi, FormError, jsonObject, matching, probePayload, suggestedProfileName, connectionNeedsAttention, projectDraftAfterSelection} = await import(modelUrl);
+const {ProfileDraft, ProjectDraft, SettingsApi, FormError, jsonObject, matching, probePayload, suggestedProfileName, connectionNeedsAttention, projectDraftAfterSelection, matchingModel, modelDetailsMode, hasModelLimits} = await import(modelUrl);
 const controllerSource = readFileSync(new URL("../shim/src/stoopwatch_sentry/settings.js", import.meta.url), "utf8").replace('"./settings-model.js"', JSON.stringify(modelUrl));
 const {SettingsPage} = await import(`data:text/javascript;base64,${Buffer.from(controllerSource + "\n//# sourceURL=settings.js").toString("base64")}`);
 const providers = [
-  {id:"openai",label:"OpenAI",available:true,base_url_supported:true,default_base_url:"https://api.openai.com/v1",api_modes:[{value:"chat",label:"Chat"},{value:"responses",label:"Responses"}],auth_modes:[{id:"api_key",fields:[{name:"api_key",label:"API key",type:"password",required:true}]}],option_fields:[],setting_fields:[{name:"temperature",label:"Temperature",type:"number",min:0,max:2}]},
+  {id:"openai",label:"OpenAI",available:true,catalog_ids:["openai"],base_url_supported:true,default_base_url:"https://api.openai.com/v1",api_modes:[{value:"chat",label:"Chat"},{value:"responses",label:"Responses"}],auth_modes:[{id:"api_key",fields:[{name:"api_key",label:"API key",type:"password",required:true}]}],option_fields:[],setting_fields:[{name:"temperature",label:"Temperature",type:"number",min:0,max:2}]},
   {id:"local",label:"Custom endpoint",available:true,base_url_required:true,api_modes:[{value:"chat",label:"Chat"}],auth_modes:[{id:"none",fields:[]},{id:"api_key",fields:[{name:"api_key",label:"API key",type:"password",required:true}]}],option_fields:[],setting_fields:[]},
   {id:"azure",label:"Azure OpenAI",available:true,catalog_selection_sets_model:false,model_label:"Deployment name",base_url_required:true,api_modes:[{value:"chat",label:"Chat"}],auth_modes:[{id:"api_key",fields:[{name:"api_key",label:"API key",type:"password",required:true}]}],option_fields:[{name:"api_version",label:"API version",type:"text",required:true}],setting_fields:[]},
   {id:"bedrock",label:"Amazon Bedrock",available:true,api_modes:[{value:"chat",label:"Native"}],auth_modes:[{id:"aws_keys",fields:[{name:"aws_access_key_id",label:"Access key",type:"password",required:true},{name:"aws_secret_access_key",label:"Secret key",type:"password",required:true}]}],option_fields:[],setting_fields:[]},
@@ -338,4 +338,108 @@ test("repository refresh keeps readable linked rows when organization access fai
     api:{list:async url=>{if(url==="/available/")throw new FormError("Permission denied");return [{repositoryId:"1",name:"linked"}];}}});
   await page.loadRepositories();assert.equal(page.repositories.linkedReady,true);assert.equal(page.repositories.availableReady,false);assert.equal(page.repositories.linked.length,1);
   assert.match(page.el("repository-error").textContent,/Organization repositories: Permission denied/);
+});
+
+
+function modelPage(profileRow = row()) {
+  const page = Object.create(SettingsPage.prototype), nodes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) nodes.set(id, {id, value: "", hidden: false, attributes: {}, setAttribute(name, value) {this.attributes[name] = value;}, focus() {this.focused = true;}});
+    return nodes.get(id);
+  };
+  const draft = new ProfileDraft(providers, profileRow);
+  Object.assign(page, {draft, profiles: [profileRow], el, custom: false, metadataMode: "auto", catalogBusy: false,
+    catalog: {models: [], catalog_providers: [{id:"openai"}, {id:"anthropic"}]}, changed() {}, renderProfileName() {}});
+  for (const [key, id] of Object.entries({model:"model",base_url:"base-url",api_mode:"api-mode",auth_mode:"auth-mode",context_window:"context-window",output_limit:"output-limit",max_output_tokens:"max-output-tokens",max_iterations:"max-iterations",timeout_seconds:"timeout-seconds",output_validation_retries:"output-validation-retries"})) el(id).value = String(draft.profile[key] ?? "");
+  el("model-name").value = draft.name; el("model-settings").value = "{}"; el("sdk-profile").value = "{}";
+  return page;
+}
+
+test("ordinary model selection shows detected facts without editable metadata controls", () => {
+  const listed = {...model, catalog_model:model.id}, page = modelPage({...row(), profile:{...row().profile, model:listed.id, catalog_model:listed.id, catalog_provider:"openai"}});
+  page.catalog.models = [listed]; page.renderModelDetails(); page.renderCapabilities(page.selectedModel());
+  assert.equal(page.el("catalog-controls").hidden, false);
+  for (const id of ["custom-model-controls", "model-details-options", "manual-model-limits", "catalog-provider-field"]) assert.equal(page.el(id).hidden, true);
+  assert.equal(page.el("selected-model-id").textContent, "Model details detected automatically");
+  assert.equal(page.el("detected-context").textContent, "128,000 tokens");
+  const html = readFileSync(new URL("../shim/src/stoopwatch_sentry/settings.html", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /catalog-provider-override|id="catalog-model"|Model capacities|catalog mapping/);
+  assert.match(html, /<summary id="behavior-heading">Advanced options<\/summary>/);
+});
+
+test("custom IDs offer explicit recovery choices without opening manual limits by default", () => {
+  const page = modelPage(); page.custom = true;
+  page.catalog.models = [{...model, id:"model-1", catalog_model:"model-1"}];
+  page.renderModelDetails(); assert.equal(page.el("model-details-options").hidden, false);
+  assert.match(page.el("model-details-help").textContent, /recognized automatically/);
+  assert.equal(page.el("manual-model-limits").hidden, true);
+  page.catalog.models = []; page.renderModelDetails();
+  assert.equal(page.el("model-details-options").hidden, false); assert.equal(page.el("manual-model-limits").hidden, true);
+  page.catalog.models = [{...model, id:"model-1", catalog_model:"model-1", output_limit:null}]; page.renderModelDetails();
+  assert.equal(page.el("model-details-options").hidden, false);
+  assert.equal(hasModelLimits(page.selectedModel()), false);
+});
+
+test("underlying model selection preserves custom gateway and Azure deployment identifiers", () => {
+  const page = modelPage(); page.custom = true; page.metadataMode = "catalog";
+  page.draft.profile.model = "my-private-deployment";
+  page.draft.selectModel(model, {preserveIdentifier:true}); page.catalog.models = [model]; page.renderModelDetails();
+  assert.equal(page.draft.profile.model, "my-private-deployment");
+  assert.equal(page.draft.profile.catalog_model, "underlying-model");
+  assert.equal(page.el("catalog-controls").hidden, false); assert.equal(page.el("manual-model-limits").hidden, true);
+  assert.equal(page.el("model-search-label").textContent, "Find the underlying model");
+  page.draft.changeProvider("azure"); page.draft.profile.model = "azure-deployment";
+  assert.equal(modelDetailsMode(page.draft.profile, page.draft.provider), "catalog");
+  page.draft.selectModel(model, {preserveIdentifier:true});
+  assert.equal(page.draft.profile.model, "azure-deployment");
+});
+
+test("manual limits remove catalog dependencies and switching back clears stale overrides", () => {
+  const draft = new ProfileDraft(providers, row()); draft.selectModel(model);
+  draft.setModelDetailsMode("manual"); draft.profile.context_window = 200000; draft.profile.output_limit = 12000;
+  assert.equal(draft.profile.catalog_provider, undefined); assert.equal(draft.profile.catalog_model, undefined);
+  assert.equal(modelDetailsMode(draft.profile, draft.provider), "manual");
+  draft.setModelDetailsMode("auto");
+  assert.equal(draft.profile.context_window, undefined); assert.equal(draft.profile.output_limit, undefined);
+  assert.equal(modelDetailsMode(draft.profile, draft.provider), "auto");
+});
+
+test("editing a custom model ID cannot accidentally keep the prior model's implicit metadata", () => {
+  const page = modelPage({...row(), profile:{...row().profile, catalog_provider:"openai", catalog_model:"model-1"}});
+  page.custom = true; page.el("model").value = "different-model";
+  page.collectModel(true);
+  assert.equal(page.draft.profile.model, "different-model");
+  assert.equal(page.draft.profile.catalog_provider, undefined); assert.equal(page.draft.profile.catalog_model, undefined);
+});
+
+test("custom metadata requirements produce actionable errors without requiring raw IDs", () => {
+  const page = modelPage(); page.custom = true; page.metadataMode = "catalog";
+  assert.throws(() => page.collectModel(true), error => error.fields["profile.catalog_model"] === "Choose the underlying model from the list.");
+  page.metadataMode = "manual";
+  assert.throws(() => page.collectModel(true), error => !!error.fields["profile.context_window"] && !!error.fields["profile.output_limit"]);
+  page.el("context-window").value = "128000"; page.el("output-limit").value = "16000"; page.collectModel(true);
+  assert.equal(page.draft.payload().profile.context_window, 128000);
+  assert.equal(page.draft.payload().profile.catalog_model, undefined);
+});
+
+test("ambiguous model IDs are not displayed as reliably detected metadata", () => {
+  const rows = [{...model,catalog_model:"shared"},{...model,catalog_provider:"other",catalog_model:"shared"}];
+  assert.equal(matchingModel({model:"shared"}, rows), null);
+  assert.equal(matchingModel({model:"shared",catalog_provider:"other"}, rows), rows[1]);
+});
+
+test("unavailable provider explanations appear for searches or the selected provider, not ordinary setup", () => {
+  const page = Object.create(SettingsPage.prototype), nodes = new Map();
+  const node = (tag, text) => ({tag, textContent:text, children:[], value:"", hidden:false,
+    append(...items){this.children.push(...items);},replaceChildren(){this.children=[];}});
+  const el = id => {if(!nodes.has(id))nodes.set(id,node("div"));return nodes.get(id);};
+  Object.assign(page,{el,node,option(){},setup:{providers},draft:new ProfileDraft(providers,row())});
+  page.renderProviders(); assert.equal(el("unavailable-providers").hidden,true);
+  el("provider-search").value="subscription"; page.renderProviders();
+  assert.equal(el("unavailable-providers").hidden,false);
+  assert.equal(el("unavailable-providers").children[0].open,true);
+  assert.match(el("unavailable-providers").children[0].children[1].textContent,/Interactive OAuth/);
+  el("provider-search").value=""; page.draft.profile.provider="subscription"; page.renderProviders();
+  assert.equal(el("unavailable-providers").hidden,false);
+  assert.equal(el("unavailable-providers").children[0].open,true);
 });

@@ -47,6 +47,7 @@ def select(relative, name, namespace, *, member=None):
 
 @pytest.fixture
 def native(monkeypatch):
+    test_shim.host.reset()
     module = ModuleType("stoopwatch_pinned_native_oracle")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     values = module.__dict__
@@ -84,7 +85,8 @@ def native(monkeypatch):
 def state_fixture(stage, stopping_point=None):
     report = {"summary": "Observed symptom", "diagnosis": "Supported diagnosis",
               "reproduction_steps": ["Reproduction"], "proposed_fix": ["Proposed change"]}
-    run = {"id": 7, "scope": {"organization_id": 41, "project_id": 59, "group_id": 71},
+    run = {"id": 7, "sentry_run_id": "11111111-1111-4111-8111-111111111111",
+           "scope": {"organization_id": 41, "project_id": 59, "group_id": 71},
            "revision": 4, "status": "completed", "owner_user_id": 73, "current_stage": stage,
            "completed_stage": stage, "updated_at": "2026-12-19T00:00:00Z", "commands": [],
            "artifacts": {"investigate": {"report": report, "brief": {"content": "Brief"}}}}
@@ -104,8 +106,8 @@ def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monk
     state = module.SeerRunState(**state_fixture(stage, stopping_point))
     serialized = state.model_dump()
     assert "metadata" not in serialized
-    assert serialized["blocks"][-1]["artifacts"][0]["key"] == "hunch"
-    assert serialized["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
+    assert not any(item["key"] == "hunch" for block in serialized["blocks"] for item in block["artifacts"])
+    assert state.metadata["hunch"]["can_refine"]
     select("autofix/autofix_agent.py", "get_current_step", native)
     select("autofix/on_completion_hook.py", "get_run_stopping_point", native)
     native["STOPPING_POINT_TO_STEP"] = {value: native["AutofixStep"](value.value)
@@ -171,7 +173,8 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
         return SimpleNamespace(status=200)
     install("sentry.auth.principal", acting_user_id=lambda _: 73)
     state_data = state_fixture("investigate")
-    state = SimpleNamespace(status=state_data["status"], blocks=[SimpleNamespace(
+    state = SimpleNamespace(run_id=7, metadata={**state_data["metadata"], "sentry_run_id": str(run.uuid)},
+        status=state_data["status"], blocks=[SimpleNamespace(
         message=SimpleNamespace(**block["message"]), artifacts=[SimpleNamespace(**artifact) for artifact in block["artifacts"]])
         for block in state_data["blocks"]])
     fetch = Mock(return_value=state)
@@ -210,7 +213,7 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     assert wire.payload.step == wire.payload.stopping_point == "solution"
     assert wire.payload.existing_run_id == 7 and wire.payload.user_context == "Consider tests"
     run.update.assert_called_once()
-    fetch.assert_not_called()
+    fetch.assert_called_once()
     # Ordinary native browser continuations have no Hunch-specific fields.
     for body in ({"step": "solution", "run_id": 7, "referrer": "api.web"},
                  {"step": "root_cause", "sentry_run_id": str(run.uuid), "insert_index": 0,
@@ -224,10 +227,35 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     fetch.assert_called_with(7, group.organization, viewer_context={"organization_id": 41, "user_id": 73})
     assert len(mirrors) == 1
 
+    # The stock root-cause Re-run action must continue a genuinely failed run
+    # with stable request identity, rather than admitting a second investigation.
+    state.status = "error"
+    failed_retry = command_body({"step": "root_cause", "sentry_run_id": str(run.uuid), "insert_index": 0})
+    dispatch(request, group, failed_retry)
+    failed_wire = FeatureRequest.model_validate(wires[-1])
+    dispatch(request, group, failed_retry)
+    assert FeatureRequest.model_validate(wires[-1]).payload.hunch_request_id == failed_wire.payload.hunch_request_id
+    assert failed_wire.payload.existing_run_id == 7 and failed_wire.payload.step == "root_cause"
+    assert len(mirrors) == 1
+    state.status = "completed"
+
+    # A stale continuation never silently turns into new paid work. New native
+    # Start Analysis is a separate root_cause request with no old run identity.
+    import stoopwatch_sentry.native_dispatch as native_dispatch
+    from rest_framework.exceptions import NotFound
+
+    with monkeypatch.context() as missing:
+        missing.setattr(native_dispatch, "fetch_state", Mock(side_effect=NotFound("Missing service state")))
+        before = len(wires)
+        with pytest.raises(NotFound):
+            dispatch(request, group, failed_retry)
+        assert len(wires) == before and len(mirrors) == 1
+
     # Each stock API entry reaches the same read-only handoff transport. Native
     # retry feedback survives camel-case normalization and contributes to the
     # idempotency identity without ever enabling coding/publication tools.
     state_data = state_fixture("handoff", "code_changes")
+    state.metadata = {**state_data["metadata"], "sentry_run_id": str(run.uuid)}
     state.blocks = [SimpleNamespace(message=SimpleNamespace(**block["message"]),
         artifacts=[SimpleNamespace(**item) for item in block["artifacts"]]) for block in state_data["blocks"]]
     for feedback in ("", "  Check retries against the new evidence.  "):
@@ -260,8 +288,10 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
 
 
 
-@pytest.mark.parametrize("response_status", [200, 401, 403, 404, 503])
-def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(native, monkeypatch, caplog, response_status):
+@pytest.mark.parametrize("response_status,changed_identity", [(status, None) for status in (200, 401, 403, 404, 503)] + [
+    (200, field) for field in ("run_id", "organization_id", "project_id", "group_id", "sentry_run_id", "absent_uuid",
+                              "metadata_none", "metadata_absent")])
+def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(native, monkeypatch, caplog, response_status, changed_identity):
     from rest_framework.exceptions import APIException
     from stoopwatch_sentry.native_dispatch import read
 
@@ -273,7 +303,19 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
     calls = []
     def state_request(body, **kwargs):
         calls.append((body, kwargs))
-        return SimpleNamespace(status=response_status, json=lambda: {"session": state_fixture("refine")})
+        session = state_fixture("refine")
+        session["metadata"]["sentry_run_id"] = str(run.uuid)
+        if changed_identity == "run_id":
+            session["run_id"] = 8
+        elif changed_identity == "metadata_none":
+            session["metadata"] = None
+        elif changed_identity == "metadata_absent":
+            session.pop("metadata")
+        elif changed_identity == "absent_uuid":
+            session["metadata"].pop("sentry_run_id")
+        elif changed_identity is not None:
+            session["metadata"][changed_identity] = str(uuid4()) if changed_identity == "sentry_run_id" else 999
+        return SimpleNamespace(status=response_status, json=lambda: {"session": session})
     error = select("models/seer_api_models.py", "SeerApiError", native)
     native.update(AgentStateRequest=dict, SeerRunState=models.SeerRunState, make_agent_state_request=state_request)
     fetch = select("agent/client_utils.py", "fetch_run_status", native)
@@ -292,7 +334,7 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
         module.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
     request, group = SimpleNamespace(user=object(), GET={}), SimpleNamespace(id=71, project_id=59, organization=SimpleNamespace(id=41))
-    if response_status in {401, 403, 404, 503}:
+    if response_status in {401, 403, 503}:
         with pytest.raises(APIException) as caught:
             read(request, group)
         assert caught.value.status_code == (502 if response_status == 503 else response_status)
@@ -300,8 +342,29 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
             assert "native_state_failed" in caplog.text and "upstream_status=503" in caplog.text
         return
     result = read(request, group)
+    if response_status == 404 or changed_identity:
+        reason = "state_mismatch" if changed_identity else "state_missing"
+        assert result["autofix"] is None
+        assert result["stoopwatch"][reason] is True
+        assert result["stoopwatch"]["sentry_run_id"] == str(run.uuid)
+        assert "revision" not in result["stoopwatch"]
+        assert "new model calls" in result["stoopwatch"]["message"]
+        assert f"native_{reason}" in caplog.text
+        assert "Supported diagnosis" not in json.dumps(result)
+        request.GET = {"sentry_run_id": str(run.uuid)}
+        with pytest.raises(APIException) as selected_missing:
+            read(request, group)
+        assert selected_missing.value.status_code == 404
+        assert selected_missing.value.detail["code"] == f"investigation_{reason}"
+        assert selected_missing.value.detail["sentry_run_id"] == str(run.uuid)
+        assert query.filter.call_args.kwargs["run__uuid"] == run.uuid
+        if changed_identity:
+            from stoopwatch_sentry.native_dispatch import NativeStateMismatch, fetch_state
+            with pytest.raises(NativeStateMismatch):
+                fetch_state(group, run, 73)
+        return
     assert result["autofix"]["sentry_run_id"] == str(run.uuid)
-    assert result["autofix"]["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
+    assert result["autofix"]["stoopwatch"]["can_refine"]
     assert calls == [({"run_id": 7, "organization_id": 41},
                       {"viewer_context": {"organization_id": 41, "user_id": 73}})]
     assert query.filter.call_args.kwargs == {"run__organization_id": 41, "source": "autofix", "group_id": 71, "project_id": 59}
@@ -467,7 +530,8 @@ def explorer(native, monkeypatch):
     query.filter.return_value = query.select_related.return_value = query
     query.first.return_value = mirror
     state = models.SeerRunState(**state_fixture("investigate"))
-    state.blocks[-1].artifacts[0].data["owner_user_id"] = 7
+    state.metadata.update(organization_id=4512603652161536, project_id=4, group_id=12, sentry_run_id=str(run.uuid))
+    state.metadata["hunch"]["owner_user_id"] = 7
     fetch = Mock(return_value=state)
     resolve = Mock(return_value=SimpleNamespace(seer_run_state_id=7, uuid=str(run.uuid)))
     class Group:
@@ -514,7 +578,9 @@ def test_native_explorer_browser_messages_use_issue_scope_current_revision_and_a
     assert "verify against current issue evidence" in command["user_context"]
     assert not command.get("enable_coding")
     path = f"explorer-chat/{explorer.run.uuid}/"
-    assert explorer.client.get(explorer.prefix+path).json()["session"]["blocks"][-1]["artifacts"][0]["key"] == "hunch"
+    session = explorer.client.get(explorer.prefix+path).json()["session"]
+    assert session["blocks"][0]["artifacts"][0]["key"] == "root_cause"
+    assert not any(item["key"] == "hunch" for block in session["blocks"] for item in block["artifacts"])
     response = explorer.post(path, {**payload, "insert_index": len(explorer.state.blocks)})
     assert response.status_code == 202
     command = test_shim.host.calls[-1][2]
@@ -555,7 +621,7 @@ def test_native_explorer_interrupt_binds_cancellation_to_owner_and_current_revis
     first_request_id = cancellation["payload"]["request_id"]
     assert explorer.post(path, {"payload": {"type": "interrupt"}}).status_code == 202
     assert test_shim.host.calls[-1][1]["payload"]["request_id"] == first_request_id
-    explorer.state.blocks[-1].artifacts[0].data["owner_user_id"] = 8
+    explorer.state.metadata["hunch"]["owner_user_id"] = 8
     assert explorer.post(path, {"payload": {"type": "interrupt"}}).status_code == 403
     assert explorer.post(path, {"payload": {"type": "create_pr"}}).status_code == 400
 

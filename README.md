@@ -18,7 +18,7 @@ project. The implementation uses observable Sentry interfaces, not private Seer 
 - **Native issue Autofix tab:** investigate, read the root cause and request a plan.
 - **Native main Seer entry:** open Hunch's hub for recent runs, issue search and
   project configuration.
-- **Hunch tools:** refine, cancel, configure the project or download `hunch.md`.
+- **Hunch tools:** refine, cancel, configure the project or copy/download `hunch.md`.
   Native code-fix actions prepare this handoff; they do not edit or publish code.
 - **Hunch settings:** choose providers, models and credentials; select models per
   project and stage; manage repository associations, instructions and MCP choices.
@@ -64,10 +64,12 @@ Scheduled workflows, global chat, code review, anomaly detection and code
 publication are not implemented. Existing native Seer workflows must be disabled
 before enabling the shim; its installation checks detect conflicts. Native
 Autofix shows the latest run; exact historical runs open in Hunch tools.
+Missing or expired backend history does not block a new investigation or require
+deleting Sentry's run records.
 
 ## Deployment requirements
 
-Release **0.6.0a1** targets stock **Sentry 26.11.0** and matching backend/shim wheels.
+Release **0.6.0a2** targets stock **Sentry 26.11.0** and matching backend/shim wheels.
 
 | Requirement | Notes |
 | --- | --- |
@@ -90,8 +92,9 @@ coherent POSIX file locks. Checkpoints restore work after scratch loss. History
 is retained by default; optional retention and safe cleanup are documented in
 [operations](docs/operations.md).
 
-**Use a fresh Stoopwatch database:** this release requires store schema **3** and
-configuration schema **2**, with no migration from older stores. Replace any
+This release requires store schema **3** and configuration schema **2**. Existing
+schema-3 stores can be reused; older schemas require a fresh Stoopwatch database,
+with no migration. Replace any
 Sentry image carrying earlier source patches with a stock base plus the shim and
 compatible independent additions.
 
@@ -144,7 +147,7 @@ error reporting with pod environment variables:
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.6.0a1
+STOOPWATCH_RELEASE=stoopwatch@0.6.0a2
 ```
 
 Callbacks retry independently of model execution; permanent failures need operator

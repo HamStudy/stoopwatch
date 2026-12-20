@@ -220,7 +220,8 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
     workflow = Workflow(settings, service.store, service.bridge, None, service.activity,
                         configuration=service.configuration)
     service.workflow = Capabilities({"hunch": workflow})
-    service.store.native = SimpleNamespace(scope=AsyncMock(return_value=SCOPE))
+    service.store.native = SimpleNamespace(scope=AsyncMock(return_value=SCOPE),
+        reference=AsyncMock(return_value="11111111-1111-4111-8111-111111111111"))
     async def authorization(scope, principal):
         await service.bridge.authorize(scope, principal)
         return {"can_write": True}
@@ -233,7 +234,8 @@ def readonly_service(*, artifacts=None, completed_stage="investigate", run_statu
 async def test_completed_artifacts_are_reauthorized_before_state_or_download(action):
     service, brief = readonly_service(run_status="running")
     app = create_app(service.settings, services=service)
-    body = json.dumps({**(SCOPE.model_dump() if action == "brief" else {"organization_id": 41}), "run_id": 7}).encode()
+    body = json.dumps({**({**SCOPE.model_dump(), "sentry_run_id": "11111111-1111-4111-8111-111111111111"}
+                         if action == "brief" else {"organization_id": 41}), "run_id": 7}).encode()
     headers = sign_headers(body, PRINCIPAL, SECRET)
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
         response = await client.post(f"/v1/automation/explorer/{action}", content=body, headers=headers)
@@ -264,7 +266,7 @@ async def test_brief_download_errors_do_not_return_saved_content(case, status):
     elif case == "unknown_capability":
         service.store.read.return_value["capability"] = "unregistered"
     scope = SCOPE.model_copy(update={"organization_id": 42}) if case == "wrong_scope" else SCOPE
-    body = json.dumps({**scope.model_dump(), "run_id": 7}).encode()
+    body = json.dumps({**scope.model_dump(), "run_id": 7, "sentry_run_id": "11111111-1111-4111-8111-111111111111"}).encode()
     app = create_app(service.settings, services=service)
     async with LifespanManager(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://service") as client:
         response = await client.post("/v1/automation/explorer/brief", content=body, headers=sign_headers(body, PRINCIPAL, SECRET))
