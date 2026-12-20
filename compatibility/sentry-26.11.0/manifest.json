@@ -59,9 +59,9 @@
     }
   ],
   "native_integration": {
-    "backend_version": "0.5.0a1",
-    "shim_version": "0.5.0a1",
-    "store_schema_version": 2,
+    "backend_version": "0.6.0a1",
+    "shim_version": "0.6.0a1",
+    "store_schema_version": 3,
     "configuration_schema_version": 2,
     "sentry_core_modifications": false,
     "configuration": "deploy/sentry/stoopwatch.conf.py",

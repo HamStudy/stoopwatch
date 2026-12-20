@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from .activity import Activity
+from .activity import configured_activity
 from .auth import verify_headers
 from .capabilities import Capabilities
 from .capabilities.hunch import DEFINITION
@@ -18,6 +18,7 @@ from .capabilities.hunch.workflow import Workflow
 from .config import ModelOptions, Settings, resolve_secret
 from .configuration import REQUESTS, Configuration
 from .domain import StoopwatchError
+from .lifecycle import Maintenance
 from .native_delivery import NativeDelivery
 from .native_seer import ROUTES, NativeSeer
 from .providers import provider_catalog
@@ -33,8 +34,7 @@ class Services:
         def secret(reference):
             return resolve_secret(reference, secret_base).get_secret_value()
         self.secrets = [secret(reference) for reference in settings.sentry.signing_secrets]
-        self.activity = Activity(dsn=secret(settings.error_dsn) if settings.error_dsn else None,
-                                 environment=settings.environment, release=settings.release)
+        self.activity = configured_activity(settings, secret_base)
         self.client = httpx.AsyncClient(timeout=settings.sentry.timeout_seconds,
                                        follow_redirects=False, trust_env=False)
         self.store = Store(secret(settings.database), {DEFINITION.name: DEFINITION},
@@ -48,6 +48,7 @@ class Services:
         self.worker = Worker(settings, self.store, self.workflow, self.activity)
         self.native = NativeSeer(self)
         self.delivery = NativeDelivery(settings, self.store, self.bridge, self.activity)
+        self.maintenance = Maintenance(settings, self.store, self.activity)
 
     async def read_run(self, scope, principal, run_id):
         await self.configuration.project(scope)
@@ -65,11 +66,13 @@ class Services:
             raise StoopwatchError("startup_failed", "Service startup failed; inspect the structured service logs") from None
         self.worker.start()
         self.delivery.start()
+        self.maintenance.start()
         self.activity.emit("service_ready")
 
     async def close(self):
         await self.worker.close()
         await self.delivery.close()
+        await self.maintenance.close()
         await self.store.close()
         await self.client.aclose()
         self.activity.close()

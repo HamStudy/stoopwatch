@@ -1,12 +1,15 @@
 # Supply your built image, ConfigMap and Secret before applying. This example
 # creates no database, integration credentials, extra runner or execution pod.
-# Use matching 0.5.0a1 backend/shim wheels, stock Sentry 26.11.0 and a schema-2 DB.
+# Use matching 0.6.0a1 backend/shim wheels, stock Sentry 26.11.0 and a schema-3 DB.
 # Secret entries include STOOPWATCH_DATABASE_URL, SEER_API_SHARED_SECRET,
 # SEER_RPC_SHARED_SECRET (callbacks), SCM_RPC_SHARED_SECRET and
 # STOOPWATCH_GIT_PRIVATE_KEY. Model keys may instead be managed in Hunch settings.
 # For large source trees, mount a suitably sized disk volume at /scratch and set
-# work_root to /scratch/stoopwatch in the JSON configuration. Keep /tmp writable
+# STOOPWATCH_WORK_ROOT=/scratch/stoopwatch (or JSON work_root). Keep /tmp writable
 # for runtime dependencies. A scratch PVC is optional; PostgreSQL is persistent.
+# Optional STOOPWATCH_HISTORY_RETENTION_DAYS enables retention; unset retains history.
+# STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS controls cleanup cadence (default 300).
+# Shared scratch volumes must support coherent POSIX advisory file locks.
 # For UI-managed API keys, include STOOPWATCH_SETTINGS_ENCRYPTION_KEY in the
 # stoopwatch Secret. All replicas must share it; back it up separately from the DB.
 # Optional Sentry error reporting: add STOOPWATCH_ERROR_DSN to that same Secret.

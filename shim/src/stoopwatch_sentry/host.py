@@ -17,6 +17,12 @@ class BackendUnavailable(APIException):
     default_code = "backend_unavailable"
 
 
+class NativeMirrorConflict(APIException):
+    status_code = 409
+    default_detail = "Sentry cannot receive this investigation result."
+    default_code = "native_mirror_conflict"
+
+
 class SentryHost:
     def __init__(self):
         from sentry.api.authentication import SessionNoAuthTokenAuthentication, ViewerContextAuthentication
@@ -105,11 +111,20 @@ class SentryHost:
             raise NotFound("The investigation does not belong to this issue") from None
 
     def native_mirror_ready(self, group, run_id, run_uuid):
-        from sentry.seer.models.run import SeerAgentRun
-        return SeerAgentRun.objects.filter(
+        from sentry.seer.models.run import SeerAgentRun, SeerRunMirrorStatus
+        mirror = SeerAgentRun.objects.filter(
             run__organization_id=group.project.organization_id, run__uuid=run_uuid,
-            run__seer_run_state_id=run_id, group_id=group.id, project_id=group.project_id,
-        ).exists()
+            group_id=group.id, project_id=group.project_id,
+        ).select_related("run").first()
+        if mirror is None:
+            raise NotFound("The native investigation mirror no longer exists for this issue")
+        if mirror.run.mirror_status == SeerRunMirrorStatus.FAILED:
+            raise NativeMirrorConflict("The native investigation mirror failed; inspect Sentry's outbox before retrying delivery")
+        if mirror.run.seer_run_state_id is None:
+            return False
+        if mirror.run.seer_run_state_id != run_id:
+            raise NativeMirrorConflict("The native investigation mirror references a different run")
+        return True
 
     def native_dispatch(self, request, group, command):
         from .native_dispatch import dispatch
@@ -175,6 +190,7 @@ class SentryHost:
             return {**(details.dict() if details is not None else {}),
                     "issue_url": group.get_absolute_url(),
                     "organization_slug": group.organization.slug,
+                    "project_id": group.project_id, "project_slug": group.project.slug,
                     "details_available": details is not None}
         if operation == "event":
             event = group.get_latest_event()

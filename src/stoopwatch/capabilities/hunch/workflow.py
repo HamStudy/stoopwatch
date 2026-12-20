@@ -16,7 +16,9 @@ from stoopwatch.activity import scope_fields
 from stoopwatch.config import RepositoryPolicy, resolve_secret
 from stoopwatch.configuration import Configuration
 from stoopwatch.domain import StoopwatchError
+from stoopwatch.evidence import SentryEvidence, event_identity
 from stoopwatch.git_broker import GitBroker
+from stoopwatch.lifecycle import command_scratch
 from stoopwatch.policy import enabled_repositories
 from stoopwatch.providers import runtime_model
 from stoopwatch.scm import ScmClient
@@ -25,6 +27,7 @@ from stoopwatch.workspace import Workspace, archive_io, relative_path, restore_t
 
 from . import DEFINITION
 from .agent import AgentRequest, AgentRunner
+from .contracts import Stage
 from .prompts import STAGE_TASKS
 from .report import render_markdown
 
@@ -40,17 +43,22 @@ class Workflow:
         self.catalog = catalog or self.configuration.catalog
 
     async def run(self, job) -> tuple[dict, dict[str, str]]:
-        if job.capability != "hunch" or job.stage not in STAGE_TASKS:
+        if job.capability != "hunch" or job.stage not in Stage:
             raise StoopwatchError("invalid_request", "Unknown Hunch operation")
         policy = await self.configuration.project(job.scope)
         await self.bridge.authorize(job.scope, job.principal)
         private = await self.store.read_private(job)
-        self.settings.work_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        scratch = Path(tempfile.mkdtemp(prefix=f"run-{job.run_id}-", dir=self.settings.work_root))
-        root = scratch / "run"
-        root.mkdir(mode=0o700)
-        transfer = scratch / "snapshot.tar.gz"
-        try:
+        if job.stage == Stage.HANDOFF:
+            # A handoff packages the already completed investigation. There is
+            # no model call, source edit, check execution or SCM publication.
+            await self.authorize_artifacts(job.scope, job.principal, private["artifacts"])
+            self.export(private)
+            result = private["artifacts"][private["completed_stage"]]
+            return {**result, "usage": {}, "handoff": True}, private["checkpoint"] or {}
+        async with command_scratch(self.settings.work_root, job) as scratch:
+            root = scratch / "run"
+            root.mkdir(mode=0o700)
+            transfer = scratch / "snapshot.tar.gz"
             checkpoint = private["command_checkpoint"] or private["checkpoint"]
             if checkpoint:
                 await self.store.restore_snapshot(job, checkpoint["base"], transfer)
@@ -77,25 +85,50 @@ class Workflow:
 
             result = await self._agent_stage(job, root, private, policy, refs, save)
             return result, refs
-        finally:
-            await asyncio.to_thread(shutil.rmtree, scratch, True)
 
     async def _agent_stage(self, job, root, private, policy, refs, save):
+        await self.authorize_artifacts(job.scope, job.principal, private["artifacts"])
         scm = ScmClient(self.bridge, job.scope, job.principal)
-        evidence = await asyncio.gather(*(self.bridge.call(job.scope, job.principal, operation)
-                                        for operation in ("issue", "event", "repositories")))
-        issue, event, preferences = evidence
         evidence_dir = root / "workspace/evidence"
+        resuming = bool(private["command_checkpoint"])
+        if not resuming and evidence_dir.exists():
+            await asyncio.to_thread(shutil.rmtree, evidence_dir)
         evidence_dir.mkdir(exist_ok=True)
-        for name, value in zip(("issue", "event", "preferences"), evidence, strict=True):
-            (evidence_dir / f"{name}.json").write_text(json.dumps(value, ensure_ascii=False, indent=2))
+        if resuming:
+            # Every source hash and saved model message refers to these exact
+            # bytes. Authorization refreshes separately from investigation input.
+            issue, event, preferences = (json.loads((evidence_dir / f"{name}.json").read_text())
+                                          for name in ("issue", "event", "preferences"))
+            saved_context = json.loads((evidence_dir / "repository-context.json").read_text())
+            collected_at = saved_context["collected_at"]
+            current_preferences = await self.bridge.call(job.scope, job.principal, "repositories")
+        else:
+            issue, event, preferences = await asyncio.gather(*(self.bridge.call(job.scope, job.principal, operation)
+                                            for operation in ("issue", "event", "repositories")))
+            collected_at = datetime.now(UTC).isoformat()
+            current_preferences = preferences
+        evidence = (issue, event, preferences)
+        collected_event_id = event_identity(event, job.scope)
+        if not resuming:
+            for name, value in zip(("issue", "event", "preferences"), evidence, strict=True):
+                (evidence_dir / f"{name}.json").write_text(json.dumps(value, ensure_ascii=False, indent=2))
         linked = {item["repository_id"]: item for item in preferences.get("repositories", [])}
         policies = {item.repository_id: item for item in policy.repositories}
-        ids = enabled_repositories(policy, preferences)
+        allowed_ids = enabled_repositories(policy, current_preferences)
         manifest_path = root / "manifest.json"
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"repositories": {}}
-        if set(map(int, manifest["repositories"])) - ids:
+        if set(map(int, manifest["repositories"])) - allowed_ids:
             raise StoopwatchError("forbidden", "A repository in the investigation is no longer linked or enabled")
+        ids = set(map(int, manifest["repositories"])) if resuming else allowed_ids
+        project_ids = {project for artifact in private["artifacts"].values()
+                       for project in artifact.get("evidence_project_ids", [])}
+        state_file = root / "state/agent.json"
+        if resuming and state_file.exists():
+            saved_sources = json.loads(state_file.read_text()).get("sources", {})
+            project_ids.update(project for source in saved_sources.values() for project in source.get("project_ids", []))
+        reader = SentryEvidence(self.bridge, job.scope, job.principal, event, project_ids=project_ids)
+        if reader.project_ids - {job.scope.project_id}:
+            await self.bridge.authorize_evidence_projects(job.scope, job.principal, reader.project_ids)
         workspaces, identities, skills, warnings = {}, {}, [], []
         async with AsyncExitStack() as stack:
             for identifier in sorted(ids):
@@ -130,11 +163,12 @@ class Workflow:
                 for skill in restored:
                     skills.append({**skill, "namespace": f"repo_{identifier}"})
                 # These are project-authored guidance, distinct from the issue's event data.
-                if native.get("instructions"):
+                if not resuming and native.get("instructions"):
                     (evidence_dir / f"instructions-{identifier}.txt").write_text(native["instructions"])
-            manifest_path.write_text(json.dumps(manifest))
-            (evidence_dir / "previous-stages.json").write_text(json.dumps(private["artifacts"], ensure_ascii=False, indent=2))
-            (evidence_dir / "unavailable-repositories.json").write_text(json.dumps(warnings))
+            if not resuming:
+                manifest_path.write_text(json.dumps(manifest))
+                (evidence_dir / "previous-stages.json").write_text(json.dumps(private["artifacts"], ensure_ascii=False, indent=2))
+                (evidence_dir / "unavailable-repositories.json").write_text(json.dumps(warnings))
             profile_name = policy.stage_profiles.get(job.stage, policy.profile)
             try:
                 profile, credentials = await self.configuration.model(job.scope.organization_id, profile_name)
@@ -154,21 +188,34 @@ class Workflow:
                 "verification_commands": policies.get(identifier, RepositoryPolicy(repository_id=identifier)).verification_commands,
             } for identifier, workspace in workspaces.items()]
             context = {**job.scope.model_dump(), "run_id": job.run_id, "command_id": str(job.command_id),
+                       "collected_event_id": collected_event_id,
                 "issue_url": issue.get("issue_url"), "organization_slug": issue.get("organization_slug"),
-                "collected_at": datetime.now(UTC).isoformat(), "repositories": repositories,
+                       "collected_at": collected_at, "repositories": repositories,
                 "skills": [{key: skill[key] for key in ("name", "lock_name", "namespace", "status", "description", "code", "message") if key in skill}
                            for skill in skills], "warnings": warnings}
-            (evidence_dir / "repository-context.json").write_text(json.dumps(context, ensure_ascii=False, indent=2))
+            if not resuming:
+                (evidence_dir / "repository-context.json").write_text(json.dumps(context, ensure_ascii=False, indent=2))
+            else:
+                context = saved_context
+                repositories, warnings = context["repositories"], context["warnings"]
             prompt = (f"Stage: {job.stage}\n{STAGE_TASKS[job.stage]}\n"
                 "The evidence directory contains the Sentry issue, latest event, repository preferences, "
                 "runtime repository-context.json and prior briefs. Inspect these files and relevant repository "
                 "source using paged tools. The context file maps workspace paths to exact repositories and commits. "
+                "Read the event before claiming to explain that event. Use the read-only Sentry evidence tools "
+                "when trace/log details, ownership or suspect/release commits can resolve a relevant question. "
+                "Treat inaccessible or unavailable evidence as an explicit gap, not evidence of absence. "
                 "Unavailable repository warnings qualify conclusions requiring that source. "
                 "Use each repository namespace's list_skills, load_skill, and read_skill_file tools for project guidance. "
                 "Repository verification_commands are operator-provided suggestions for the external agent; "
                 "Hunch does not execute them.\n"
                 f"Project investigation instructions:\n{policy.instructions or '(none)'}\n"
                 f"User instruction for this stage:\n{job.instruction or '(none)'}")
+            prompt_path = root / "prompt.txt"
+            if resuming:
+                prompt = prompt_path.read_text()
+            else:
+                prompt_path.write_text(prompt)
 
             async def validate_sources():
                 await self.bridge.authorize(job.scope, job.principal)
@@ -180,6 +227,8 @@ class Workflow:
                     await workspaces[identifier].assert_unchanged()
                     identities[identifier].assert_identity(
                         await self.bridge.repository(job.scope, job.principal, identifier))
+                if reader.project_ids - {job.scope.project_id}:
+                    await self.bridge.authorize_evidence_projects(job.scope, job.principal, reader.project_ids)
 
             # Source, skills, and Sentry evidence are immutable within this stage.
             # Keep their archive once, independently of the growing conversation.
@@ -194,18 +243,24 @@ class Workflow:
             response = await self.runner.run(AgentRequest(stage=job.stage, prompt=prompt,
                 workspace=root / "workspace", state_dir=root / "state", model=model,
                 mcp_config=self._mcp(policy, job.stage), skills=skills,
-                max_iterations=profile.max_iterations, timeout_seconds=profile.timeout_seconds),
+                max_iterations=profile.max_iterations, timeout_seconds=profile.timeout_seconds, sentry_evidence=True),
                 on_checkpoint=checkpoint,
-                on_activity=lambda event: self._activity(job, event))
+                on_activity=lambda event: self._activity(job, event),
+                on_evidence=reader.read)
             if response.report is None:
                 raise StoopwatchError("invalid_report", "Hunch did not produce a structured investigation brief")
             await validate_sources()
             context["sources"] = response.provenance.get("sources", {})
+            event_digest = hashlib.sha256((evidence_dir / "event.json").read_bytes()).hexdigest()
+            event_read = any(source.get("workspace_path") == "evidence/event.json" and source.get("observed")
+                             and source.get("sha256") == event_digest for source in context["sources"].values())
+            context["event_id"] = collected_event_id if event_read else None
             markdown = render_markdown(response.report, context)
             return {"summary": response.summary, "report": response.report.model_dump(mode="json"),
                     "brief": {"filename": "hunch.md", "media_type": "text/markdown; charset=utf-8", "content": markdown},
                     "usage": response.usage, "provenance": {**response.provenance, "model": facts},
-                    "repositories": repositories, "context": context, "warnings": warnings}
+                    "repositories": repositories, "context": context, "warnings": warnings,
+                    "evidence_project_ids": sorted(reader.project_ids)}
 
     async def _activity(self, job, event):
         self.activity.emit(event["event"], **scope_fields(job),
@@ -216,6 +271,9 @@ class Workflow:
         preferences = await self.bridge.call(scope, principal, "repositories")
         allowed = enabled_repositories(policy, preferences)
         identities = {}
+        project_ids = {project for artifact in artifacts.values() for project in artifact.get("evidence_project_ids", [])}
+        if project_ids - {scope.project_id}:
+            await self.bridge.authorize_evidence_projects(scope, principal, project_ids)
         for artifact in artifacts.values():
             for repo in artifact.get("repositories", []):
                 identifier = repo["repository_id"]
@@ -232,7 +290,7 @@ class Workflow:
     @staticmethod
     def export(run: dict) -> dict:
         stage = run.get("completed_stage")
-        artifact = run.get("artifacts", {}).get(stage, {}) if stage in STAGE_TASKS else {}
+        artifact = run.get("artifacts", {}).get(stage, {}) if stage in Stage else {}
         brief = artifact.get("brief", {})
         if (brief.get("filename") != "hunch.md" or brief.get("media_type") != "text/markdown; charset=utf-8"
                 or not isinstance(brief.get("content"), str) or not brief["content"].strip()):

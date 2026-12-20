@@ -14,7 +14,7 @@ export function hunchState(response) {
   const value = run.blocks.flatMap(block => block.artifacts || []).findLast(item => item.key === "hunch")?.data;
   if (!value || !Number.isSafeInteger(value.run_id) || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
       !["queued", "running", "completed", "failed", "cancelled"].includes(value.status) ||
-      !["investigate", "refine"].includes(value.current_stage) || !Number.isSafeInteger(value.owner_user_id) ||
+      !["investigate", "refine", "handoff"].includes(value.current_stage) || !Number.isSafeInteger(value.owner_user_id) ||
       ["brief_available", "can_cancel", "can_refine", "delivery_pending"].some(key => typeof value[key] !== "boolean")) {
     throw new HunchError("This run has no readable Hunch report. Start a new investigation or check the Stoopwatch service version.");
   }
@@ -34,8 +34,8 @@ export const isActive = state => !!state && (["queued", "running"].includes(stat
 export const needsPolling = state => isActive(state) || !!state?.delivery_pending;
 
 export class HunchApi {
-  constructor({api, extras, csrf}, fetcher = globalThis.fetch) {
-    this.api = api; this.extras = extras; this.csrf = csrf; this.fetcher = fetcher;
+  constructor({api, extras, csrf, selectedRun = ""}, fetcher = globalThis.fetch) {
+    this.api = api; this.selectedRun = selectedRun; this.extras = extras; this.csrf = csrf; this.fetcher = fetcher;
   }
   async request(url, {method = "GET", body, markdown = false, signal} = {}) {
     const mutation = !["GET", "HEAD"].includes(method);
@@ -66,7 +66,7 @@ export class HunchApi {
     return data;
   }
   setup() { return this.request(this.api + "setup/").then(setupState); }
-  state() { return this.request(this.api + "?mode=explorer").then(hunchState); }
+  state({latest = false} = {}) { return this.request(this.api + "?mode=explorer" + (!latest && this.selectedRun ? `&sentry_run_id=${encodeURIComponent(this.selectedRun)}` : "")).then(hunchState); }
   start(body) { return this.request(this.api + "?mode=explorer", {method: "POST", body}); }
   cancel(body) { return this.request(this.extras + "cancel/", {method: "POST", body}); }
   brief(runId) { return this.request(this.extras + "brief/", {method: "POST", body: {run_id: runId}, markdown: true}); }
@@ -75,7 +75,8 @@ export class HunchApi {
 export class PendingAction {
   constructor(uuid = () => crypto.randomUUID()) { this.uuid = uuid; this.pending = null; }
   body(action, state, instruction) {
-    const step = action === "refine" || action === "retry" && state?.current_stage === "refine" ? "solution" : "root_cause";
+    const step = action === "retry" && state?.current_stage === "handoff" ? "code_changes"
+      : action === "refine" || action === "retry" && state?.current_stage === "refine" ? "solution" : "root_cause";
     const body = {step, ...(instruction.trim() ? {user_context: instruction.trim()} : {})};
     if (action === "start") return body;
     if (!state) throw new HunchError("Refresh the investigation before continuing.");

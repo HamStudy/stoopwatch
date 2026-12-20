@@ -45,7 +45,11 @@ class OrganizationPermission(ProjectPermission):
 
 class ProjectEndpoint(APIView):
     def dispatch(self, request, *args, **kwargs):
-        self.matches = kwargs.pop("organization_id_or_slug") == str(ORG)
+        organization = kwargs.pop("organization_id_or_slug")
+        self.matches = organization in {str(ORG), host.organization.slug}
+        customer_domain = request.META.get("HTTP_X_CUSTOMER_DOMAIN")
+        if customer_domain:
+            self.matches = self.matches and organization == customer_domain
         self.matches = kwargs.pop("project_id_or_slug") == "4" and self.matches
         kwargs["project"] = host.project
         return super().dispatch(request, *args, **kwargs)
@@ -59,7 +63,11 @@ class ProjectEndpoint(APIView):
 
 class OrganizationEndpoint(APIView):
     def dispatch(self, request, *args, **kwargs):
-        self.matches = kwargs.pop("organization_id_or_slug") == str(ORG)
+        organization = kwargs.pop("organization_id_or_slug")
+        self.matches = organization in {str(ORG), host.organization.slug}
+        customer_domain = request.META.get("HTTP_X_CUSTOMER_DOMAIN")
+        if customer_domain:
+            self.matches = self.matches and organization == customer_domain
         kwargs["organization"] = host.organization
         return super().dispatch(request, *args, **kwargs)
 
@@ -138,8 +146,8 @@ def test_settings_page_is_available_without_a_run_and_escapes_names():
     assert b"org&lt;script&gt;" in response.content
     assert b"project<script>" not in response.content
     assert b"settings.js" in response.content
-    assert f'data-repositories="/api/0/projects/{ORG}/4/stoopwatch/repositories/"'.encode() in response.content
-    assert f'data-available-repositories="/api/0/organizations/{ORG}/repos/"'.encode() in response.content
+    assert b'data-repositories="/api/0/projects/org%3Cscript%3E/4/stoopwatch/repositories/"' in response.content
+    assert b'data-available-repositories="/api/0/organizations/org%3Cscript%3E/repos/"' in response.content
     assert response["Cache-Control"] == "private, no-store"
     assert client.get(PAGE, HTTP_X_ANONYMOUS="1").status_code == 403
     assert client.get(PAGE.replace("/4/", "/5/")).status_code == 404
@@ -286,7 +294,7 @@ def test_page_substitutes_setup_endpoints_and_module_assets():
     client, _ = browser()
     page = client.get(PAGE).content.decode()
     for endpoint in (SETUP, CATALOG, VALIDATE, TEST):
-        assert endpoint in page
+        assert endpoint.replace(str(ORG), "org%3Cscript%3E") in page
     assert "@@" not in page
     assert 'type="module"' in page
 
@@ -304,3 +312,21 @@ def test_native_project_settings_entry_uses_owned_page_and_native_authorization(
     assert client.get(page.replace('/4/', '/99/')).status_code == 404
     host.ai = False
     assert client.get(page).status_code == 403
+
+
+def test_customer_domain_settings_follow_generated_slug_urls_with_native_identity():
+    import re
+
+    host.organization.slug = "fixture-org"
+    client = Client()
+    page = client.get("/stoopwatch/fixture-org/projects/4/settings/", HTTP_X_CUSTOMER_DOMAIN="fixture-org")
+    assert page.status_code == 200
+    html = page.content.decode()
+    urls = dict(re.findall(r'data-(api|profiles|setup|catalog)="([^"]+)"', html))
+    assert len(urls) == 4
+    for name, url in urls.items():
+        assert "/fixture-org/" in url and str(ORG) not in url
+        response = client.get(url + ("?provider=openai" if name == "catalog" else ""), HTTP_X_CUSTOMER_DOMAIN="fixture-org")
+        assert response.status_code == 200
+        assert host.calls[-1][1]["organization_id"] == ORG
+        assert client.get(url.replace("fixture-org", str(ORG)), HTTP_X_CUSTOMER_DOMAIN="fixture-org").status_code == 404

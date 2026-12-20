@@ -1,7 +1,7 @@
 # Acceptance and release checks
 
 This document separates local evidence from an installed Sentry deployment test.
-Release **0.5.0a1** uses the separate shim and stock Sentry extension/Seer contracts.
+Release **0.6.0a1** uses the separate shim and stock Sentry extension/Seer contracts.
 No Sentry source modifications, replacement bundles or runtime monkey-patches
 are allowed. No production Sentry or Kubernetes deployment is changed by these
 checks.
@@ -28,14 +28,15 @@ The release checks cover:
   wheel-install check verifies existing Sentry bytes stay unchanged. The sample
   image recipe copies only the shim package and has no source/asset overlay.
 
-Local validation on **2026-12-19** for **0.5.0a1**:
+Local validation on **2026-12-19** for **0.6.0a1**:
 
-- **640 Python tests passed, zero skipped**, including disposable PostgreSQL,
-  unchanged-source oracles, native settings/overview/summary and wheel checks.
-- **64 Node tests passed** for settings, reports, hub, navigation boundaries and
+- **725 Python tests passed, zero skipped**, including disposable PostgreSQL,
+  unchanged-source oracles, native settings/overview/summary, evidence provenance,
+  callback settlement, retention/cleanup races and wheel checks.
+- **68 Node tests passed** for settings, reports, hub, navigation boundaries and
   the unchanged native summary consumer.
 - The actual stock frontend browser workflow passed, including an unconfigured
-  project opening model settings instead of dispatching a failing investigation.
+  project exposing its settings and readiness message without dispatching a run.
 - Separate Chromium checks passed for hub pagination, permissions, Markdown
   safety and light/dark/mobile presentation. Independent adversarial review
   findings were fixed and regression-tested.
@@ -60,6 +61,26 @@ workers, completion callbacks and SCM access working together. Native callbacks
 are acknowledged at the RPC boundary; Sentry can log/swallow internal hook
 failures, and a lost HTTP acknowledgement can repeat notification effects.
 
+## Review findings and resolution
+
+The implementation was reviewed in repeated author and independent cross-review
+rounds. The final independent review reported no further actionable correctness
+defects in the reviewed scope; this is not a guarantee of defect-free software.
+
+| Review focus | Findings closed |
+| --- | --- |
+| Native UI and history | Removed translated-button and header-DOM dependencies; selected historical UUIDs stay selected; lost admission polling cannot mistake an old selected run for a newly accepted one; handoff and retry states remain usable. |
+| Native protocol and deployment | All native code/PR/agent request variants prepare a truthful Markdown handoff; changed native callable/state contracts are detected; scheduled execution is disabled; enabled conflicting native workflows are checked explicitly against the DB. |
+| Delivery and persistence | Permanent callback errors and absent/failed mirrors stop retrying; operator settlement is fenced; retention/deletion races protect active work and snapshots; scratch reclamation requires ownership and released locks. |
+| Evidence and privacy | Same-command inputs remain byte-identical; inspected-event identity drives summaries; cross-project traces are reauthorized on saved access; log project identity is bound and validated. |
+| Complete regression suite | Existing test doubles were updated for new evidence callbacks, authoritative project metadata and selected-run query fields; production behavior was not weakened to accommodate mocks. |
+
+The source-map wizard still requires the explicit **Self-hosted diagnostics**
+view for correct self-hosted instructions. Native headings retain Sentry's Seer
+wording, and its Markdown renderer does not link to unknown owned routes; Hunch
+explains its actual behavior and uses Hunch tools for download/configuration.
+These are documented integration boundaries, not hidden runtime overrides.
+
 ## Reproduce local checks
 
 Install the locked environment with the `server`, `agent` and `test` extras.
@@ -74,7 +95,7 @@ uv build --wheel --out-dir dist
 uv build --project shim --wheel --out-dir dist/sentry-shim
 export STOOPWATCH_TEST_DATABASE_URL=postgresql://USER@127.0.0.1:PORT/stoopwatch_test
 export STOOPWATCH_SENTRY_SOURCE=/build/sentry-26.11.0
-export STOOPWATCH_SHIM_WHEEL="$PWD/dist/sentry-shim/stoopwatch_sentry_shim-0.5.0a1-py3-none-any.whl"
+export STOOPWATCH_SHIM_WHEEL="$PWD/dist/sentry-shim/stoopwatch_sentry_shim-0.6.0a1-py3-none-any.whl"
 uv run --no-sync pytest -q
 export STOOPWATCH_TEST_PYTHON="$PWD/.venv/bin/python"
 # Native summary-consumer tests transpile a small unchanged upstream function:
@@ -120,8 +141,8 @@ Sentry, modify source or execute proposed verification commands.
 
 ## Installed-Sentry acceptance
 
-Use an isolated Sentry installation/project, matching **0.5.0a1** backend and shim,
-stock **26.11.0** source/frontend, and a dedicated backend database at schema 2.
+Use an isolated Sentry installation/project, matching **0.6.0a1** backend and shim,
+stock **26.11.0** source/frontend, and a dedicated backend database at schema 3 (model configuration schema 2).
 Use the intended ingress, SSO/session middleware and custom image additions.
 There is no automatic migration from earlier Stoopwatch state or settings.
 
@@ -131,7 +152,7 @@ There is no automatic migration from earlier Stoopwatch state or settings.
    unchanged Sentry source/compiled assets and server SELF_HOSTED mode. Browser
    `isSelfHosted` is scoped false only on the documented AI surfaces; ordinary
    pages and source-map diagnostics retain true. Check health alerts, back/forward
-   navigation, source-map wizard copy buttons and organization AI opt-out.
+   navigation, the explicit self-hosted diagnostics view/source-map wizard and organization AI opt-out.
 2. With no configured model, open settings from that panel. Choose a provider,
    model and credentials; use **Save and use for this project**. Confirm popup
    save/close refreshes readiness and credential values never return to the UI.

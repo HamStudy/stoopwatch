@@ -4,6 +4,8 @@ This read path never starts a model, computes fixability or triggers automation.
 An issue-level brief is not claimed to describe a separately requested event.
 """
 
+import re
+
 from django.urls import re_path
 from rest_framework.exceptions import NotFound, ParseError
 
@@ -30,10 +32,6 @@ def issue_summary(group, state, *, event_id=None):
         "stoopwatch": {"provider": "hunch", "scope": "issue", "ready": False,
                        "reason": "not_ready", "message": "Run Hunch from this issue's Seer tab to prepare an investigation summary."},
     }
-    if event_id is not None:
-        result["stoopwatch"].update(reason="event_not_available", message=
-            "Hunch's saved investigation is issue-scoped; it is not a new summary of the requested event.")
-        return result
     if not isinstance(state, dict) or "autofix" not in state:
         raise NativeStateUnavailable("The investigation service returned an invalid summary state.")
     run = state["autofix"]
@@ -54,13 +52,23 @@ def issue_summary(group, state, *, event_id=None):
     if not isinstance(report, dict) or any(not isinstance(report.get(key), str) or not report[key].strip()
                                           for key in ("summary", "diagnosis", "confidence")):
         raise NativeStateUnavailable("The investigation service returned an invalid stored summary.")
+    inspected_event_id = hunch.get("event_id")
+    if inspected_event_id is not None and (not isinstance(inspected_event_id, str)
+                                          or not re.fullmatch(r"[a-f0-9]{32}", inspected_event_id)):
+        raise NativeStateUnavailable("The investigation service returned an invalid inspected event identity.")
+    if event_id is not None and (not inspected_event_id or event_id.lower() != inspected_event_id):
+        result["stoopwatch"].update(reason="event_not_available", message=
+            "Hunch has no saved investigation for the requested event. The saved report is not relabeled as a different event.")
+        return result
     # Native UI prefers whatsWrong over headline and appends possibleCause.
     # Keep attribution in that visible field, and retain the report's confidence.
-    result.update(headline=report["summary"], whatsWrong=f"**Hunch investigation.** {report['summary']}",
+    result.update(eventId=inspected_event_id or "", headline=report["summary"], whatsWrong=f"**Hunch investigation.** {report['summary']}",
                   possibleCause=f"Diagnosis ({report['confidence']}): {report['diagnosis']}")
     result["stoopwatch"].update(ready=True, reason=None,
         message="Summary from the saved Hunch investigation; no new model request was made.",
         runId=run.get("run_id"), revision=hunch.get("revision"), reportStatus=report.get("status"))
+    if inspected_event_id:
+        result["stoopwatch"]["scope"] = "event"
     return result
 
 

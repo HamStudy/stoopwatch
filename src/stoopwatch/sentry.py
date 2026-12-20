@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from .auth import body_signature, sign_headers
+from .auth import body_signature, sign_headers, viewer_token
 from .domain import Principal, Scope, StoopwatchError
 
 
@@ -43,6 +43,35 @@ class SentryBridge:
     async def native_mirror_ready(self, scope: Scope, principal: Principal, run_id: int, run_uuid: str) -> bool:
         value = await self.call(scope, principal, "native_mirror", run_id=run_id, run_uuid=run_uuid)
         return value.get("ready") is True
+
+    async def evidence_rpc(self, scope: Scope, principal: Principal, method: str, arguments: dict) -> Any:
+        from .evidence import RPC_ARGUMENTS
+
+        principal.assert_scope(scope)
+        if method not in RPC_ARGUMENTS or set(arguments) - RPC_ARGUMENTS[method]:
+            raise StoopwatchError("invalid_request", "Unknown Sentry evidence operation or arguments")
+        if "issue_id" in RPC_ARGUMENTS[method] and arguments.get("issue_id") != str(scope.group_id):
+            raise StoopwatchError("forbidden", "Evidence must belong to the current issue")
+        # The stock public endpoint derives current user/project access from this
+        # native viewer context. No generic internal RPC or service-only access.
+        headers = {"Content-Type": "application/json", "X-Viewer-Context": viewer_token(principal, self.secret),
+                   "X-Seer-Referrer": "stoopwatch.hunch"}
+        return await self.request("POST", f"/api/0/organizations/{scope.organization_id}/seer-rpc/{method}/",
+                                  encoded({"args": arguments}), headers)
+
+    async def authorize_evidence_projects(self, scope: Scope, principal: Principal, project_ids) -> None:
+        principal.assert_scope(scope)
+        for project_id in sorted(set(project_ids)):
+            if type(project_id) is not int or project_id <= 0:
+                raise StoopwatchError("invalid_request", "Stored Sentry evidence has an invalid project identity")
+            if project_id == scope.project_id:
+                continue
+            # This stock project-scoped RPC checks organization ownership and
+            # current viewer access before it resolves the method. Its small
+            # response is discarded; this is authorization, not agent evidence.
+            value = await self.evidence_rpc(scope, principal, "get_project_members", {"project_id": project_id, "limit": 1})
+            if value is None:
+                raise StoopwatchError("forbidden", "A project used by this investigation is no longer accessible")
 
     async def native_callback(self, principal: Principal, method: str, arguments: dict) -> None:
         if method not in {"deliver_feature_result", "call_on_completion_hook"}:

@@ -80,7 +80,7 @@ async def test_native_start_exact_bytes_identity_current_access_and_no_legacy_ap
         assert (await client.post("/api/runs/start", json={})).status_code == 404
 
 
-@pytest.mark.parametrize("step", ["code_changes", "open_pr", "pr_iteration"])
+@pytest.mark.parametrize("step", ["open_pr", "pr_iteration"])
 async def test_unsupported_stages_are_explicit_and_never_queued(step):
     services = service()
     with pytest.raises(StoopwatchError, match="code changes") as error:
@@ -95,6 +95,59 @@ async def test_unsupported_pipeline_stopping_points_are_never_queued(stopping_po
     with pytest.raises(StoopwatchError, match="stops at investigation"):
         await services.native.start(FeatureRequest.model_validate(feature(stopping_point=stopping_point)), PRINCIPAL)
     services.store.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("context,stage", [(None, "handoff"), ("Check the edge case", "refine")])
+async def test_native_code_action_prepares_handoff_or_refines_user_feedback(context, stage):
+    services = service()
+    request = FeatureRequest.model_validate(feature(step="code_changes", stopping_point="code_changes",
+        existing_run_id=1, hunch_request_id=str(uuid4()), hunch_expected_revision=2, user_context=context))
+    await services.native.start(request, PRINCIPAL)
+    admitted = services.store.submit.call_args.args[0]
+    assert admitted.stage == stage and admitted.instruction == context
+    assert services.store.submit.call_args.kwargs["native"]["stopping_point"] == "code_changes"
+
+
+def test_native_handoff_contains_exact_brief_and_no_claimed_code_or_pr():
+    run = {"id": 19, "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
+        "current_stage": "handoff", "completed_stage": "handoff", "updated_at": "2026-12-19T00:00:00Z",
+        "commands": [], "artifacts": {"handoff": {"report": REPORT, "brief": {"content": "markdown"},
+            "context": {"organization_slug": "example"}}}}
+    state = project_state(run, PRINCIPAL, can_write=True)
+    assert state["metadata"]["stopping_point"] == "code_changes"
+    assert not state["repo_pr_states"]
+    assert state["blocks"][0]["artifacts"][0]["key"] == "hunch_handoff"
+    assert "has not edited source" in state["blocks"][-1]["message"]["content"]
+    assert "**Hunch tools**" in state["blocks"][-1]["message"]["content"]
+    assert "**Download hunch.md**" in state["blocks"][-1]["message"]["content"]
+
+
+async def test_handoff_reuses_authorized_brief_without_model_or_scratch(store, tmp_path):
+    from test_contracts import configuration
+
+    from stoopwatch.capabilities.hunch.workflow import Workflow
+
+    root = await store.submit(stage(), PRINCIPAL)
+    job = await store.claim("fixture", 60)
+    brief = {"filename": "hunch.md", "media_type": "text/markdown; charset=utf-8", "content": "# Existing findings"}
+    await store.complete(job, {"report": REPORT, "brief": brief, "repositories": [], "usage": {"model_calls": 2}})
+    previous = await store.read(SCOPE, root.run_id)
+    await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage="handoff",
+        run_id=root.run_id, expected_revision=previous["revision"]), PRINCIPAL)
+    job = await store.claim("fixture", 60)
+    bridge = SimpleNamespace(authorize=AsyncMock(), call=AsyncMock(return_value={"repositories": []}))
+    runner = SimpleNamespace(run=AsyncMock(side_effect=AssertionError("No model for handoff")))
+    settings = configuration().model_copy(update={"work_root": tmp_path / "unused"})
+    workflow = Workflow(settings, store, bridge, None, Activity(stream=io.StringIO()), runner=runner)
+    result, checkpoint = await workflow.run(job)
+    await store.complete(job, result, checkpoint)
+    current = await store.read(SCOPE, root.run_id)
+    assert workflow.export(current) == brief
+    assert result["usage"] == {} and result["handoff"] is True
+    runner.run.assert_not_awaited()
+    bridge.authorize.assert_awaited_once_with(SCOPE, PRINCIPAL)
+    bridge.call.assert_awaited_once_with(SCOPE, PRINCIPAL, "repositories")
+    assert not settings.work_root.exists()
 
 
 async def test_requested_solution_uses_one_completed_report_and_persists_native_stop(store):

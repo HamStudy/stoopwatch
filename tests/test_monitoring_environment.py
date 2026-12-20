@@ -4,7 +4,7 @@ import io
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -18,12 +18,13 @@ ENVIRONMENT_NAMES = (
     "STOOPWATCH_ERROR_DSN", "STOOPWATCH_ENVIRONMENT", "STOOPWATCH_RELEASE",
     "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE",
 )
+LIFECYCLE_ENVIRONMENT_NAMES = ("STOOPWATCH_HISTORY_RETENTION_DAYS", "STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS", "STOOPWATCH_WORK_ROOT")
 DSN = "https://fixture-public-key@sentry.example.invalid/123"
 
 
 @pytest.fixture(autouse=True)
 def isolated_environment(monkeypatch):
-    for name in (*ENVIRONMENT_NAMES, "STOOPWATCH_CONFIG", "STOOPWATCH_CONFIG_JSON",
+    for name in (*ENVIRONMENT_NAMES, *LIFECYCLE_ENVIRONMENT_NAMES, "STOOPWATCH_CONFIG", "STOOPWATCH_CONFIG_JSON",
                  "STOOPWATCH_SETTINGS_ENCRYPTION_KEY"):
         monkeypatch.delenv(name, raising=False)
 
@@ -106,6 +107,58 @@ def test_monitoring_environment_stays_out_of_agent_and_mcp_processes(monkeypatch
     inherited = _environment()
     assert not set(ENVIRONMENT_NAMES) & inherited.keys()
     assert "private-monitoring-value" not in inherited.values()
+
+
+def test_retention_is_disabled_until_configured_and_pod_environment_is_validated(monkeypatch, tmp_path):
+    configured_source(monkeypatch, tmp_path)
+    assert load_settings()[0].history_retention_days is None
+    monkeypatch.setenv("STOOPWATCH_HISTORY_RETENTION_DAYS", "12.5")
+    monkeypatch.setenv("STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("STOOPWATCH_WORK_ROOT", str(tmp_path))
+    settings, _ = load_settings()
+    assert settings.history_retention_days == 12.5 and settings.maintenance_interval_seconds == 60
+    assert settings.work_root == tmp_path
+    monkeypatch.setenv("STOOPWATCH_HISTORY_RETENTION_DAYS", "")
+    assert load_settings()[0].history_retention_days is None
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_cannot_accidentally_enable_one_day_retention(monkeypatch, tmp_path, value):
+    configured_source(monkeypatch, tmp_path, history_retention_days=value)
+    with pytest.raises(ValidationError):
+        load_settings()
+
+
+@pytest.mark.parametrize("name,value", [("STOOPWATCH_HISTORY_RETENTION_DAYS", "nan"),
+    ("STOOPWATCH_HISTORY_RETENTION_DAYS", "-1"), ("STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS", "inf"),
+    ("STOOPWATCH_WORK_ROOT", "relative/path")])
+def test_invalid_lifecycle_environment_does_not_bypass_validation(monkeypatch, tmp_path, name, value):
+    configured_source(monkeypatch, tmp_path)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        load_settings()
+
+
+@pytest.mark.parametrize("unexpected", [True, False])
+def test_operator_failures_use_configured_sentry_and_flush_without_reporting_usage_errors(monkeypatch, tmp_path, capsys, unexpected):
+    from stoopwatch import cli
+    from stoopwatch.domain import StoopwatchError
+
+    configured_source(monkeypatch, tmp_path)
+    monkeypatch.setenv("STOOPWATCH_ERROR_DSN", DSN)
+    reporter = SimpleNamespace(init=Mock(), capture_event=Mock(), flush=Mock())
+    monkeypatch.setitem(sys.modules, "sentry_sdk", reporter)
+    error = RuntimeError("private database detail") if unexpected else StoopwatchError("conflict", "The callback is active")
+    monkeypatch.setattr(cli, "operator", AsyncMock(side_effect=error))
+    assert cli.main(["deliveries"]) == 1
+    assert reporter.init.call_args.kwargs["dsn"] == DSN
+    if unexpected:
+        reporter.capture_event.assert_called_once()
+        assert "private database detail" not in json.dumps(reporter.capture_event.call_args.args)
+    else:
+        reporter.capture_event.assert_not_called()
+    reporter.flush.assert_called_once()
+    assert DSN not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("disabled", [False, True])

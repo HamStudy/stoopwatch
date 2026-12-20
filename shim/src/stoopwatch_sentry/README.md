@@ -1,6 +1,6 @@
 # Sentry integration for Hunch
 
-The **0.5.0a1** shim works with the matching backend and **stock Sentry 26.11.0**.
+The **0.6.0a1** shim works with the matching backend and **stock Sentry 26.11.0**.
 Install its separate wheel and supplemental configuration; no Sentry source,
 compiled assets, templates or imported runtime functions are modified. Follow the
 [installation guide](../../../deploy/sentry/README.md). Stoopwatch is independent
@@ -10,18 +10,21 @@ Internal `seer` names are compatibility contracts.
 The **native issue Autofix tab** renders Sentry's unchanged React analysis and
 plan cards. The **native main Seer link** opens an explicitly branded Hunch hub
 with recent runs, issue search and project settings. The script-extension hook
-adds Hunch attribution/tools and opens handoff/configuration popups. Native
-code-fix buttons lead to the Markdown handoff; they do not start a coding worker.
+adds a separate Hunch attribution/tools panel and configuration/report popups.
+Native coding actions prepare a Markdown handoff through the same API contract,
+including command-palette actions and translated interfaces; no coding worker
+or source edit is invented.
 
 The configured Django template backend and client-config view set browser
 `isSelfHosted=false` only for authenticated native issue/Seer documents. Stock
 Sentry otherwise hides the issue tab even with `autofix-page`. Server mode stays
 `SELF_HOSTED`, and browser `sentryMode`, `isOnPremise`, origins, users and permission
 fields remain unchanged. Crossing that scope loads a fresh document. The extension
-preserves self-hosted health alerts; source-map debugging opens an ordinary
-self-hosted document so native copy commands never acquire the SaaS-only flag.
-Select the frame again in that document; the extension does not guess an index
-across expanded/collapsed stack traces. Mandatory native superuser setup and
+preserves self-hosted health alerts. Use its **Self-hosted diagnostics** link
+before native **Unminify Code**: on AI-enabled documents, Sentry's own wizard
+helper uses the shared browser flag and adds `--saas`. The diagnostics link opens
+the ordinary self-hosted document, where the original instructions are correct.
+Select the frame again there; Stoopwatch does not rewrite the native dialog. Mandatory native superuser setup and
 Beacon-consent prompts retain the ordinary self-hosted document until completed.
 This is explicit shim configuration, not a replacement template or runtime patch.
 
@@ -35,13 +38,21 @@ used or changed. Hunch command identity is appended to the shim's own request
 payload after validation by the stock Autofix payload model.
 
 These are pinned internal contracts, not a stable upstream third-party API.
-The native UI adapter targets `/organizations/<org>/...` self-hosted routes;
-customer-domain shorthand routes keep native behavior.
+The native UI adapter handles `/organizations/<org>/...` and customer-domain
+`/issues/...` routes using Sentry's published bootstrap organization identity.
+Browser API/settings URLs preserve the organization slug. The backend Sentry
+base URL must be an organization-neutral internal or canonical Sentry origin,
+not an organization-specific customer domain: signed service bridge routes use
+native numeric organization IDs. Navigation observes standard URL events (with
+a URL-only fallback for older browsers), never native button text or DOM layout.
 Stoopwatch preserves server deployment identity and does not claim unrelated AI products.
 The shim adds no Sentry database tables; native run and integration records stay
 in Sentry. Stoopwatch uses a dedicated PostgreSQL database. Hunch does not edit
-source, run checks or publish changes. Native UI coding actions open the handoff;
-direct unsupported API operations are rejected explicitly.
+source, run checks or publish changes. Native coding actions display the handoff
+in the unchanged Code Changes card; its stock heading may still say the fix could
+not be applied automatically. Unsupported product APIs are rejected explicitly.
+The native Autofix tab shows the latest run. Saved-run selections use Hunch tools,
+which send the exact native run UUID and never silently switch to the latest.
 
 ## Settings from the issue panel
 
@@ -64,8 +75,10 @@ the explicit tool-calling diagnostic requires billing consent.
 
 ## HTTP boundaries
 
-Browser requests use Sentry's existing session. All browser mutations, including
-brief downloads, require its CSRF token. Scope comes from authorized Sentry
+Browser requests use Sentry's existing session. Browser mutations and the tools
+page's brief download POST require its CSRF token. The native code card explains
+how to open **Hunch tools → Download hunch.md**; stock Sentry Markdown does not
+render links to extension-owned routes. Scope comes from authorized Sentry
 objects, not caller-supplied permission flags. AI opt-outs and current issue,
 project and repository access are enforced. Only the run initiator with current
 write permission can refine or cancel. Downloads recheck source access.

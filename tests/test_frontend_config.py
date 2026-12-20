@@ -129,9 +129,12 @@ def test_duplicate_diagnostics_parameters_match_browser_first_value(query, adapt
 
 
 @pytest.mark.parametrize("path", ["/issues/123/autofix/", "/seer/investigations/"])
-def test_bare_customer_domain_routes_keep_native_identity(path, native_config):
+def test_customer_domain_routes_use_native_bootstrap_organization_identity(path, native_config):
     native_config["customerDomain"] = {"subdomain": "example"}
-    assert adapt_client_config(native_config, RequestFactory().get(path)) is native_config
+    adapted = adapt_client_config(native_config, RequestFactory().get(path))
+    assert adapted["isSelfHosted"] is False
+    assert adapted["sentryMode"] == "SELF_HOSTED"
+    assert adapted["customerDomain"] == native_config["customerDomain"]
 
 
 @pytest.mark.parametrize("referer", [

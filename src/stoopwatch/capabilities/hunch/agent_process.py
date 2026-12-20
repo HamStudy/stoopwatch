@@ -52,6 +52,17 @@ class Channel:
         if (await asyncio.to_thread(self.receive)).get("type") != "ack":
             raise StoopwatchError("operation_failed", "The checkpoint was not acknowledged")
 
+    async def evidence(self, operation: str, arguments: dict) -> dict:
+        from pydantic_ai.exceptions import ToolFailed
+
+        self.send({"type": "evidence", "operation": operation, "arguments": arguments})
+        response = await asyncio.to_thread(self.receive)
+        if response.get("type") != "evidence_result":
+            raise StoopwatchError("operation_failed", "The evidence request was not acknowledged")
+        if "error" in response:
+            raise ToolFailed(response["error"]["message"])
+        return response["result"]
+
 
 def _path(root: Path, value: str) -> Path:
     target = (root / value).resolve()
@@ -164,10 +175,44 @@ def _tools(request: AgentRequest, sources: dict[str, dict] | None = None, *,
             page, digest = _file_page(target, offset, length, encoding=encoding)
         except (OSError, UnicodeDecodeError):
             raise ToolFailed("The source cannot be read in this encoding; binary files support base64") from None
-        sources[path] = {"sha256": digest, "kind": "skill" if path.startswith("skill:") else "source"}
+        sources[path] = {"sha256": digest, "kind": "skill" if path.startswith("skill:") else "source",
+                         "observed": bool(page["content"]) or sources.get(path, {}).get("observed", False)}
+        if not path.startswith("skill:"):
+            sources[path]["workspace_path"] = target.relative_to(request.workspace.resolve()).as_posix()
         return {"source_id": path, "path": path, "encoding": encoding, **page, "sha256": digest}
 
     return [list_source, read_source]
+
+
+def _sentry_tools(channel: Channel, sources: dict) -> list[Any]:
+    async def read(operation, **arguments):
+        result = await channel.evidence(operation, arguments)
+        sources[result["source_id"]] = result["provenance"]
+        return result
+
+    async def get_sentry_issue_ownership() -> dict:
+        """Read this issue's configured ownership/CODEOWNERS matches; does not assign anyone."""
+        return await read("get_issue_ownership")
+
+    async def get_sentry_issue_commit_context(start: str | None = None, end: str | None = None) -> dict:
+        """Read suspect, stack and release commits for this issue; optional ISO time range, no SCM writes."""
+        return await read("get_issue_committers", start=start, end=end)
+
+    async def get_sentry_trace(trace_id: str | None = None, additional_attributes: list[str] | None = None) -> dict:
+        """Read an accessible trace waterfall; defaults to the collected event's trace. Use full trace IDs from evidence."""
+        return await read("get_trace_waterfall", trace_id=trace_id, additional_attributes=additional_attributes)
+
+    async def get_sentry_trace_logs(trace_id: str | None = None, start: str | None = None,
+                                   end: str | None = None, message_substring: str = "", limit: int | None = None) -> dict:
+        """Read accessible logs for a trace, defaulting to the collected event's trace and Sentry's time range.
+
+        Use ISO start/end to narrow time, message_substring to filter, or an explicit
+        limit when needed. Missing logs do not establish that a trace had no errors.
+        """
+        return await read("get_log_attributes_for_trace", trace_id=trace_id, start=start, end=end,
+                          message_substring=message_substring, limit=limit)
+
+    return [get_sentry_issue_ownership, get_sentry_issue_commit_context, get_sentry_trace, get_sentry_trace_logs]
 
 
 async def _model(config: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
@@ -287,6 +332,8 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
     sources = dict(checkpoint.get("sources", {})) if checkpoint else {}
     skills = SkillRuntime(request.skills)
     builtin_tools = _tools(request, sources, skill_runtime=skills)
+    if request.sentry_evidence:
+        builtin_tools.extend(_sentry_tools(channel, sources))
     builtin_names = {tool.__name__ for tool in builtin_tools} | skills.tools.keys()
     agent = Agent(model, tools=builtin_tools, toolsets=toolsets, capabilities=skills.capabilities, retries=0,
                   output_type=str if request.stage == "probe" else ToolOutput(InvestigationReport, name="submit_brief",
@@ -311,7 +358,7 @@ async def execute(request: AgentRequest, channel: Channel) -> None:
             collect_tool_sources(ctx.messages)
             if any(item.source not in sources for item in output.evidence):
                 raise ModelRetry("The brief references evidence that was not read. Use the exact source_id "
-                    "returned by read_source, skill:<namespace>/<name>/<path> for a successful official skill read, or mcp:<prefixed_tool_name> for a received MCP result. "
+                    "returned by read_source or a Sentry evidence tool, skill:<namespace>/<name>/<path> for a successful official skill read, or mcp:<prefixed_tool_name> for a received MCP result. "
                     "Do not add line numbers or labels to the source ID. Read missing evidence first, or remove "
                     "the unsupported finding and record it as unknown. Available source IDs: " + json.dumps(sorted(sources)))
         return output

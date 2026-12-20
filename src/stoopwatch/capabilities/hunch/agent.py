@@ -36,6 +36,7 @@ class AgentRequest:
     skills: list[dict[str, Any]] = field(default_factory=list)
     max_iterations: int | None = None
     timeout_seconds: float | None = None
+    sentry_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class AgentResult:
 
 Checkpoint = Callable[[bytes], Awaitable[None]]
 Activity = Callable[[dict[str, Any]], Awaitable[None]]
+EvidenceReader = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def encode_frame(value: dict[str, Any]) -> bytes:
@@ -100,6 +102,7 @@ class AgentRunner:
     async def run(
         self, request: AgentRequest, on_checkpoint: Checkpoint | None = None,
         on_activity: Activity | None = None,
+        on_evidence: EvidenceReader | None = None,
     ) -> AgentResult:
         if request.max_iterations is not None and request.max_iterations <= 0:
             raise StoopwatchError("invalid_request", "The configured model request limit must be positive")
@@ -111,12 +114,13 @@ class AgentRunner:
         env["HOME"] = home
         env["TMPDIR"] = home
         try:
-            return await self._run_process(request, env, on_checkpoint, on_activity)
+            return await self._run_process(request, env, on_checkpoint, on_activity, on_evidence)
         finally:
             await asyncio.to_thread(shutil.rmtree, home, True)
 
     async def _run_process(self, request: AgentRequest, env: dict[str, str],
-                           on_checkpoint: Checkpoint | None, on_activity: Activity | None) -> AgentResult:
+                           on_checkpoint: Checkpoint | None, on_activity: Activity | None,
+                           on_evidence: EvidenceReader | None) -> AgentResult:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "stoopwatch.capabilities.hunch.agent_process", stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -142,6 +146,17 @@ class AgentRunner:
                         if on_activity is not None:
                             await on_activity({key: message[key] for key in
                                 ("event", "model_calls", "tool_calls") if key in message})
+                    elif kind == "evidence":
+                        try:
+                            if on_evidence is None or not request.sentry_evidence:
+                                raise StoopwatchError("forbidden", "Sentry evidence is unavailable for this request")
+                            value = await on_evidence(message.get("operation"), message.get("arguments"))
+                            reply = {"type": "evidence_result", "result": value}
+                        except StoopwatchError as error:
+                            reply = {"type": "evidence_result", "error": {
+                                "kind": error.kind, "message": error.safe_message}}
+                        process.stdin.write(encode_frame(reply))
+                        await process.stdin.drain()
                     elif kind == "result":
                         return AgentResult(message["summary"], message["usage"], message["provenance"],
                             InvestigationReport.model_validate(message["report"]) if message.get("report") else None)

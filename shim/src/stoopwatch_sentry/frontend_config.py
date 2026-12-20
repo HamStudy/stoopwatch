@@ -17,8 +17,11 @@ _SEER_PATH = re.compile(r"^/organizations/[^/]+/seer(?:/.*)?$")
 _CLIENT_CONFIG_PATHS = frozenset({"/api/client-config", "/api/client-config/"})
 
 
-def is_native_seer_path(path):
+def is_native_seer_path(path, customer_domain=None):
     """Identify the two native Seer surfaces, including their child routes."""
+    if isinstance(customer_domain, Mapping) and isinstance(customer_domain.get("subdomain"), str) and customer_domain["subdomain"]:
+        if re.match(r"^/(?:issues|seer)(?:/|$)", path):
+            path = "/organizations/" + customer_domain["subdomain"] + path
     return bool(_ISSUE_PATH.fullmatch(path) or _SEER_PATH.fullmatch(path))
 
 
@@ -75,7 +78,7 @@ def adapt_client_config(config, request):
         or config.get("isSelfHosted") is not True
         or config.get("sentryMode") != "SELF_HOSTED"
         or config.get("isAuthenticated") is not True
-        or not is_native_seer_path(_document_path(request))
+        or not is_native_seer_path(_document_path(request), config.get("customerDomain"))
     ):
         return config
     return {

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {HubApi, HunchHub, nativeIssueUrl, projectSettingsUrl, paginationLinks} from "../shim/src/stoopwatch_sentry/hub.js";
+import {HubApi, HunchHub, nativeIssueUrl, savedRunUrl, projectSettingsUrl, paginationLinks} from "../shim/src/stoopwatch_sentry/hub.js";
 
-test("hub links use native Autofix and saved native conversation IDs without integer truncation", () => {
+test("hub uses native Autofix for latest issues and exact saved-run tools for history", () => {
   assert.equal(nativeIssueUrl("my org", "9223372036854775807"), "/organizations/my%20org/issues/9223372036854775807/autofix/");
-  assert.equal(nativeIssueUrl("org", "12", "native-uuid"), "/organizations/org/issues/12/autofix/?explorerRunId=native-uuid");
+  assert.equal(savedRunUrl("org", "12", "c4f417fe-7a90-44d1-a36f-cd15342b0ab1"), "/stoopwatch/org/issues/12/?run=c4f417fe-7a90-44d1-a36f-cd15342b0ab1");
+  assert.throws(() => savedRunUrl("org", "12", "invalid"));
   assert.equal(projectSettingsUrl("org/id", "14"), "/stoopwatch/org%2Fid/projects/14/settings/");
   for (const value of ["../other", "javascript:alert(1)", "12/other", null]) assert.throws(() => nativeIssueUrl("org", value));
 });

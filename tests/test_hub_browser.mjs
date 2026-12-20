@@ -8,7 +8,7 @@ import path from "node:path";
 const {chromium} = await import(process.env.STOOPWATCH_PLAYWRIGHT_MODULE
   ? pathToFileURL(process.env.STOOPWATCH_PLAYWRIGHT_MODULE).href : "playwright");
 const assets = fileURLToPath(new URL("../shim/src/stoopwatch_sentry/", import.meta.url));
-const prefix = "/api/0/organizations/41/", requests = [], errors = [], external = [];
+const prefix = "/api/0/organizations/example/", requests = [], errors = [], external = [];
 const runId = "b21898a5-97b2-4194-913a-251c0b851c1c";
 let revoked = false;
 const server = createServer((request, response) => {
@@ -39,7 +39,7 @@ const server = createServer((request, response) => {
     response.writeHead(404); return response.end("{}");
   }
   let html = readFileSync(path.join(assets, "hub.html"), "utf8");
-  for (const [key, value] of Object.entries({ORGANIZATION: "example", ORGANIZATION_ID: "41", RUNS: prefix + "seer/runs/", ISSUES: prefix + "issues/", PROJECTS: prefix + "projects/", NONCE: "hub-fixture"})) html = html.replaceAll(`@@${key}@@`, value);
+  for (const [key, value] of Object.entries({ORGANIZATION: "example", RUNS: prefix + "seer/runs/", ISSUES: prefix + "issues/", PROJECTS: prefix + "projects/", NONCE: "hub-fixture"})) html = html.replaceAll(`@@${key}@@`, value);
   response.writeHead(200, {"Content-Type": "text/html", "Content-Security-Policy": "script-src 'nonce-hub-fixture' 'strict-dynamic'; object-src 'none'; base-uri 'self'"});
   response.end(html);
 });
@@ -57,8 +57,8 @@ try {
   const page = await context.newPage(); page.on("pageerror", error => errors.push(error.message));
   await page.goto(origin + "/organizations/example/seer/automations/");
   await page.locator("#runs-list li").waitFor();
-  assert.equal(await page.locator("#runs-list .result-title").getAttribute("href"), `/organizations/example/issues/123/autofix/?explorerRunId=${runId}`);
-  assert.equal(await page.locator("#projects-list .result-title").getAttribute("href"), "/stoopwatch/41/projects/91/settings/");
+  assert.equal(await page.locator("#runs-list .result-title").getAttribute("href"), `/stoopwatch/example/issues/123/?run=${runId}`);
+  assert.equal(await page.locator("#projects-list .result-title").getAttribute("href"), "/stoopwatch/example/projects/91/settings/");
   assert.equal(await page.locator("#issues-list li").count(), 2);
   assert.equal(await page.locator("#issues-list img").count(), 0); assert.equal(await page.evaluate(() => window.pwned), undefined);
   assert.match(await page.locator(".identity").textContent(), /does not run scheduled automations/);

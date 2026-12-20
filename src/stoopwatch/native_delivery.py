@@ -40,12 +40,27 @@ class NativeDelivery:
                 self.activity.failure("native_delivery_failed", error, **fields)
                 if delivery is not None:
                     try:
-                        kind = error.kind if isinstance(error, StoopwatchError) else "sentry_unavailable"
-                        await self.store.native.advance(delivery, delivery["phase"], error=kind,
-                            retry_seconds=min(60, self.settings.poll_seconds * 2 ** min(delivery["attempts"], 6)))
+                        await self.record_failure(delivery, error)
                     except Exception as persistence_error:
                         self.activity.failure("native_delivery_persistence_failed", persistence_error, **fields)
                 await asyncio.sleep(self.settings.poll_seconds)
+
+    async def record_failure(self, delivery, error):
+        kind = error.kind if isinstance(error, StoopwatchError) else "sentry_unavailable"
+        http_status = getattr(error, "details", {}).get("http_status")
+        # Revocation/deletion and invalid callbacks require an operator decision.
+        # Rate limits, request timeouts and server/network errors remain durable
+        # retries; there is no hidden attempt count that discards notifications.
+        permanent = kind in {"forbidden", "not_found", "invalid_request", "unsupported"} or (
+            type(http_status) is int and 400 <= http_status < 500 and http_status not in {408, 425, 429})
+        status = "dead_letter" if permanent else "pending"
+        changed = await self.store.native.advance(delivery, delivery["phase"], error=kind, status=status,
+            http_status=http_status if type(http_status) is int else None,
+            retry_seconds=0 if permanent else min(60, self.settings.poll_seconds * 2 ** min(delivery["attempts"], 6)))
+        if changed and permanent:
+            self.activity.emit("native_delivery_dead_letter", "warn", **self.fields(delivery),
+                               reason=kind, http_status=http_status)
+        return changed
 
     @staticmethod
     def fields(delivery):

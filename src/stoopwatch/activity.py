@@ -25,6 +25,13 @@ def sanitized_event(event, _hint):
         "release", "environment", "exception", "fingerprint", "tags") if key in event}
 
 
+def configured_activity(settings, secret_base=None):
+    from .config import resolve_secret
+
+    return Activity(dsn=resolve_secret(settings.error_dsn, secret_base).get_secret_value() if settings.error_dsn else None,
+                    environment=settings.environment, release=settings.release)
+
+
 class Activity:
     def __init__(self, *, stream=None, dsn: str | None = None, environment="production", release=None):
         self.stream = stream or sys.stdout

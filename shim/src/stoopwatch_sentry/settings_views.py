@@ -9,6 +9,7 @@ from rest_framework.permissions import BasePermission
 from rest_framework.renderers import JSONRenderer, TemplateHTMLRenderer
 from rest_framework.response import Response
 
+from .browser_urls import organization_segment
 from .security import object_body, verify_body_signature
 from .views import SafeErrors, private_response, render_page
 
@@ -42,17 +43,18 @@ def build_settings_urlpatterns(host):
 
         def get(self, request, project):
             host.authorize_project_settings(request, project)
+            organization = organization_segment(project.organization, project.organization_id)
             return render_page(request, "settings.html", {
                 "@@PROJECT@@": getattr(project, "slug", project.id),
                 "@@ORGANIZATION@@": getattr(project.organization, "slug", project.organization_id),
-                "@@API@@": f"/api/0/projects/{project.organization_id}/{project.id}/stoopwatch/settings/",
-                "@@REPOSITORIES@@": f"/api/0/projects/{project.organization_id}/{project.id}/stoopwatch/repositories/",
-                "@@AVAILABLE_REPOSITORIES@@": f"/api/0/organizations/{project.organization_id}/repos/",
-                "@@PROFILES@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/",
-                "@@SETUP@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-setup/",
-                "@@CATALOG@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-catalog/",
-                "@@VALIDATE@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/validate/",
-                "@@TEST@@": f"/api/0/organizations/{project.organization_id}/stoopwatch/model-profiles/test/",
+                "@@API@@": f"/api/0/projects/{organization}/{project.id}/stoopwatch/settings/",
+                "@@REPOSITORIES@@": f"/api/0/projects/{organization}/{project.id}/stoopwatch/repositories/",
+                "@@AVAILABLE_REPOSITORIES@@": f"/api/0/organizations/{organization}/repos/",
+                "@@PROFILES@@": f"/api/0/organizations/{organization}/stoopwatch/model-profiles/",
+                "@@SETUP@@": f"/api/0/organizations/{organization}/stoopwatch/model-setup/",
+                "@@CATALOG@@": f"/api/0/organizations/{organization}/stoopwatch/model-catalog/",
+                "@@VALIDATE@@": f"/api/0/organizations/{organization}/stoopwatch/model-profiles/validate/",
+                "@@TEST@@": f"/api/0/organizations/{organization}/stoopwatch/model-profiles/test/",
             })
 
     class ProfileVisibility(BasePermission):

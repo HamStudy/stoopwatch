@@ -110,13 +110,13 @@ def handler_for(fixture):
                 return self.respond(b'''<!doctype html><title>Synthetic settings popup</title><h1>Settings popup fixture</h1><p>The actual model configuration UI has a separate browser fixture.</p><button onclick="window.opener.postMessage({type:'stoopwatch:configuration-saved'},location.origin);window.close()">Save fixture configuration</button>''', content_type="text/html")
             if path == "/organizations/fixture/issues/71/autofix/":
                 content = (ASSETS / "hunch.html").read_text()
-                values = {"API": API, "EXTRAS": EXTRAS, "CSRF": "fixture-csrf", "NONCE": "fixture-nonce", "USER_ID": 7,
+                values = {"API": API, "EXTRAS": EXTRAS, "CSRF": "fixture-csrf", "NONCE": "fixture-nonce", "USER_ID": 7, "SELECTED_RUN": "",
                     "ISSUE": "CHECKOUT-71 · Payment profile validation", "ISSUE_URL": "/organizations/fixture/issues/71/"}
                 for key, value in values.items():
                     content = content.replace(f"@@{key}@@", html.escape(str(value), quote=True))
                 return self.respond(content.encode(), content_type="text/html")
             if path == "/organizations/fixture/issues/71/":
-                return self.respond(b'''<!doctype html><title>Owned launcher fixture</title><main><h1>Synthetic issue toolbar</h1><p>This is a local DOM fixture, not the native Sentry app.</p><div role="banner"><button>Resolve</button></div></main><script src="/stoopwatch/assets/launcher.js"></script>''', content_type="text/html")
+                return self.respond(b'''<!doctype html><title>Owned launcher fixture</title><main><h1>Synthetic issue page</h1><p>This is a local fixture, not the native Sentry app.</p></main><script>window.__initialData={isAuthenticated:true,sentryMode:"SELF_HOSTED",stoopwatch:{nativeSeerScope:true}};</script><script src="/stoopwatch/assets/launcher.js"></script>''', content_type="text/html")
             return self.respond({"error": "not_found"}, 404)
 
         def do_POST(self):

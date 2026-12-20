@@ -243,7 +243,7 @@ async def test_queued_stage_uses_current_profile_and_disable_fences_its_checkpoi
     observed = []
 
     class Runner:
-        async def run(self, request, *, on_checkpoint, on_activity):
+        async def run(self, request, *, on_checkpoint, on_activity, on_evidence):
             observed.append(request)
             assert request.model["model"] == "selected-after-queue"
             assert request.model["credentials"]["api_key"] == "private-test-model-key"

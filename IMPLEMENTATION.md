@@ -96,8 +96,7 @@ API. The native hosted client has a product-access gate; the shim's authorized
 handlers call its unchanged lower-level run/transport primitives without altering
 that gate. UI extensions belong entirely to Stoopwatch and do not change Sentry's
 React component implementation. Matching backend/shim artifacts are required.
-There is no generic run HTTP API or legacy credential reader. Database/configuration
-schema 2 remains the current contract; schema 1 is rejected without migration or
+There is no generic run HTTP API or legacy credential reader. Store schema 3 and configuration schema 2 are required; older stores are rejected without migration or
 data deletion. A source-patched Sentry image must be replaced by an unmodified base.
 Source pins and auth fixtures document the contracts tested for Sentry 26.11.0.
 

@@ -173,10 +173,10 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Release and popup behavior
 
-Use matching **0.5.0a1** backend and shim wheels with stock Sentry **26.11.0**
+Use matching **0.6.0a1** backend and shim wheels with stock Sentry **26.11.0**
 and the supplemental configuration. No Sentry source patch or frontend rebuild
-is required. Database/configuration schema 2 remains the current contract; older
-schema 1 is rejected without migration. There is no legacy credential envelope or
+is required. Store schema 3 and model-configuration schema 2 are required; older stores
+are rejected without migration. Use a fresh Stoopwatch database. There is no legacy credential envelope or
 top-level `api_key` alias. All replicas must use the same release, configuration
 and encryption key.
 
@@ -187,3 +187,36 @@ blocked, the popup offers a normal settings link. Unsaved changes are protected
 when closing, reloading or switching profiles. The standalone settings URL above
 also works. Investigation runs in the native issue Autofix tab. The main Seer navigation
 opens the Hunch hub; no separate bookmark is required.
+
+
+The Hunch tools panel is separate from Sentry's React layout. Its settings and
+report links open ordinary same-origin pages, with a normal navigation fallback
+when a popup is blocked. The native Seer navigation loads the Hunch hub through
+the composed server route; it does not depend on button wording or page markup.
+
+Selecting a recent investigation opens that exact saved run in Hunch tools. The
+native Autofix tab displays the issue's latest run; historical selection is kept
+in the owned page and sent as the native run UUID on each state request. Starting
+a new investigation changes that selection explicitly. A missing or inaccessible
+saved run returns an error rather than silently displaying a different run.
+
+For source-map setup, open **Self-hosted diagnostics** in the Hunch panel before
+using Sentry's **Unminify Code** action. The AI-enabled document's scoped browser
+flag also affects Sentry's wizard command; the diagnostics view restores the
+normal self-hosted flag and instructions without rewriting the native dialog.
+
+
+## Kubernetes storage and maintenance
+
+Infrastructure configuration remains deployment-owned. `STOOPWATCH_WORK_ROOT`
+overrides the absolute JSON `work_root` path. Optional
+`STOOPWATCH_HISTORY_RETENTION_DAYS` enables history deletion; no history expires
+by default, and an empty value disables it. `STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS`
+controls the sweep cadence (default 300 seconds). These settings do not limit
+repository size or investigation length. See [operations](operations.md) for
+protected active runs, callback settlement and scratch filesystem requirements.
+
+Set `sentry.base_url` to an organization-neutral Sentry origin reachable from the
+backend, normally its canonical host or internal ingress. Browser customer-domain
+routes use organization slugs; service/SCM paths use numeric IDs and must not be
+sent through an organization-specific customer-domain host.

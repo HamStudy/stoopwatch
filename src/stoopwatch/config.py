@@ -177,9 +177,18 @@ class Settings(StrictModel):
     worker_concurrency: int = Field(default=1, gt=0)
     lease_seconds: int = Field(default=60, ge=10)
     poll_seconds: float = Field(default=1, gt=0)
+    history_retention_days: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    maintenance_interval_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
     error_dsn: SecretReference | None = None
     environment: str = "production"
     release: str | None = None
+
+    @field_validator("history_retention_days", mode="before")
+    @classmethod
+    def explicit_retention_period(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Choose a retention period in days, or null to disable retention")
+        return value
 
     @model_validator(mode="after")
     def validate_references(self) -> "Settings":
@@ -199,7 +208,7 @@ class Settings(StrictModel):
             raise ValueError("work_root must be an absolute writable scratch path")
         return self
 
-def _monitoring_environment(settings: Settings) -> Settings:
+def _deployment_environment(settings: Settings) -> Settings:
     """Deployment environment overrides JSON; retain secret references, not DSNs."""
     overrides = {}
     for field, names in {
@@ -214,7 +223,12 @@ def _monitoring_environment(settings: Settings) -> Settings:
                 overrides[field] = EnvironmentSecret(kind="env", name=name) if value else None
             else:
                 overrides[field] = value
-    return settings.model_copy(update=overrides)
+    for field, name in {"history_retention_days": "STOOPWATCH_HISTORY_RETENTION_DAYS",
+                        "maintenance_interval_seconds": "STOOPWATCH_MAINTENANCE_INTERVAL_SECONDS",
+                        "work_root": "STOOPWATCH_WORK_ROOT"}.items():
+        if name in os.environ:
+            overrides[field] = None if field == "history_retention_days" and not os.environ[name] else os.environ[name]
+    return Settings.model_validate({**settings.model_dump(), **overrides})
 
 
 def load_settings(path: str | None = None) -> tuple[Settings, Path | None]:
@@ -223,6 +237,6 @@ def load_settings(path: str | None = None) -> tuple[Settings, Path | None]:
     if inline is not None and configured_path is not None:
         raise StoopwatchError("configuration", "Choose JSON environment configuration or a configuration file")
     if inline is not None:
-        return _monitoring_environment(Settings.model_validate_json(inline)), None
+        return _deployment_environment(Settings.model_validate_json(inline)), None
     source = Path(configured_path or "stoopwatch.json").resolve()
-    return _monitoring_environment(Settings.model_validate(json.loads(source.read_text()))), source.parent
+    return _deployment_environment(Settings.model_validate(json.loads(source.read_text()))), source.parent

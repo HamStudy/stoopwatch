@@ -4,6 +4,7 @@ from django.conf import settings
 from django.urls import re_path
 from rest_framework.renderers import JSONRenderer, TemplateHTMLRenderer
 
+from .browser_urls import organization_segment
 from .views import SafeErrors, private_response, render_page
 
 
@@ -20,10 +21,9 @@ def build_hub_urlpatterns(host):
         def get(self, request, organization):
             host.authorize_organization_settings(request, organization)
             slug = getattr(organization, "slug", None) or str(organization.id)
-            prefix = f"/api/0/organizations/{organization.id}/"
+            prefix = f"/api/0/organizations/{organization_segment(organization)}/"
             return render_page(request, "hub.html", {
                 "@@ORGANIZATION@@": slug,
-                "@@ORGANIZATION_ID@@": organization.id,
                 "@@RUNS@@": prefix + "seer/runs/",
                 "@@ISSUES@@": prefix + "issues/",
                 "@@PROJECTS@@": prefix + "projects/",

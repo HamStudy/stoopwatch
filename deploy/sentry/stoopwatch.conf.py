@@ -12,7 +12,7 @@ STOOPWATCH_ENABLED = os.environ.get("STOOPWATCH_ENABLED", "true").lower() == "tr
 if STOOPWATCH_ENABLED:
     INJECTED_SCRIPT_ASSETS = [
         *INJECTED_SCRIPT_ASSETS,
-        "/stoopwatch/assets/launcher.js?v=0.5.0a1",
+        "/stoopwatch/assets/launcher.js?v=0.6.0a1",
     ]
     # Keep the native engine options and alias. Only the browser capability
     # context on native Seer surfaces is adapted; native templates are unchanged.
@@ -28,6 +28,10 @@ if STOOPWATCH_ENABLED:
     # URL is served by the Hunch hub; scheduled-workflow APIs remain unavailable.
     SENTRY_FEATURES["organizations:seer-primary-nav"] = True
     SENTRY_FEATURES["organizations:seer-automations"] = True
+    # Keep the native scheduled executor disabled. The shared automations flag
+    # also gates metric triggers: the deploy check rejects enabled workflow
+    # configurations instead of overriding their runtime implementation.
+    SENTRY_FEATURES["organizations:seer-scheduled-automations"] = False
 STOOPWATCH_URL = os.environ["STOOPWATCH_URL"]
 STOOPWATCH_TIMEOUT = float(os.environ.get("STOOPWATCH_TIMEOUT", "30"))
 
@@ -58,6 +62,9 @@ SCM_GIT_GRANT_PUBLIC_KEYS = list(
 )
 SENTRY_VIEWER_CONTEXT_ENABLED = True
 SENTRY_FEATURES["organizations:scm-git-endpoint"] = True
+# Stock read-only Seer evidence RPC: authenticates the initiating viewer and
+# applies Sentry's current organization/project access checks.
+SENTRY_FEATURES["organizations:seer-public-rpc"] = True
 # Hunch implements the native step-by-step investigation/proposed-fix protocol.
 # Hosted single-run coding and SaaS billing protocols are separate capabilities.
 SENTRY_FEATURES["organizations:autofix-single-run"] = False

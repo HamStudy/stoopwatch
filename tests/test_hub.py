@@ -32,9 +32,9 @@ def test_native_and_owned_entries_render_truthful_hub_without_launching_work(rou
     assert "Hunch by Stoopwatch" in page and "built-in <strong>Seer</strong> navigation" in page
     assert "does not run scheduled automations" in page
     assert "Opening this page does not start a model run" in page
-    assert f'data-runs="/api/0/organizations/{ORG}/seer/runs/"' in page
-    assert f'data-issues="/api/0/organizations/{ORG}/issues/"' in page
-    assert f'data-projects="/api/0/organizations/{ORG}/projects/"' in page
+    assert 'data-runs="/api/0/organizations/org%3Cscript%3E/seer/runs/"' in page
+    assert 'data-issues="/api/0/organizations/org%3Cscript%3E/issues/"' in page
+    assert 'data-projects="/api/0/organizations/org%3Cscript%3E/projects/"' in page
     assert 'data-organization="org&lt;script&gt;"' in page
     assert "@@" not in page and "org<script>" not in page
     assert host.calls == []

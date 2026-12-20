@@ -38,7 +38,7 @@ Use Sentry's **native Autofix tab** inside an issue to start an investigation,
 read the root cause and request a plan. The **native Seer main-navigation entry**
 opens Hunch's organization hub: recent investigations, issue search and project
 configuration. The **Hunch tools** action offers refinement, cancellation,
-settings and **Download hunch.md**. Native code-fix buttons open this handoff;
+settings and **Download hunch.md**. Native code-fix actions prepare this handoff;
 Hunch never reports edits, tests or a published change it did not perform.
 
 **Hunch settings** offers provider/model selection, credentials, per-project/stage
@@ -56,12 +56,21 @@ capability: `isSelfHosted=false` on authenticated native issue/Seer documents.
 This is necessary because stock Sentry hides the Autofix tab independently of
 feature flags. **Server mode remains SELF_HOSTED**; `sentryMode`, `isOnPremise`,
 authentication and permissions remain native. Navigation across this scope loads
-a fresh document. The script-extension hook adds Hunch attribution/tools, preserves
-self-hosted health alerts and opens source-map diagnostics in an ordinary
-self-hosted document. Mandatory native superuser setup/consent prompts take
-precedence. The UI adapter targets self-hosted `/organizations/<org>/...` routes;
-customer-domain shorthand retains native behavior. No Sentry-owned file or
-imported function is replaced.
+a fresh document. The script-extension hook adds a separate Hunch tools panel and
+preserves self-hosted health alerts. It uses standard navigation events and actual
+link URLs, never translated button text, native DOM layout or React internals.
+Older browsers fall back to observing URL changes only. Customer-domain issue
+routes use Sentry's published organization identity; generated API and settings
+links retain that organization's slug. Mandatory native superuser setup/consent
+prompts take precedence. No Sentry-owned file or imported function is replaced.
+
+**Source-map diagnostics caveat:** Sentry's native **Unminify Code** dialog reads
+that same browser flag and may add `--saas` to its wizard command on an AI-enabled
+issue document. Use the Hunch panel's **Self-hosted diagnostics** link first. It
+opens the issue with the ordinary self-hosted configuration, so native diagnostics
+produce the correct instructions. The native dialog has no separate documented
+configuration hook; Stoopwatch does not rewrite its buttons or generated command.
+
 
 The main Seer link is native; its Hunch hub and configuration/report popups are
 Stoopwatch-owned UI. Sentry's native labels can still say Seer. This independent
@@ -280,23 +289,22 @@ transfer cap. Windowed reads stream file data and hashes; paged listings retain 
 requested entries. Omitted window lengths request the full result, which still
 needs to fit the model context and process memory.
 
-Set the scratch path in the same JSON configuration used by the pod, for example:
-
-```json
-{"work_root":"/scratch/stoopwatch"}
-```
+Set `STOOPWATCH_WORK_ROOT=/scratch/stoopwatch` on the pod, or set the absolute
+`work_root` path in JSON. The environment variable takes precedence.
 
 Mount storage with sufficient free space at `/scratch`; the service account must
 be able to write there. Clones, archive transfer files, Git request spools, agent
 homes and child-process `TMPDIR` use this location. Allow space for source/Git
 data plus a compressed archive transfer per active command, and multiply by
 worker concurrency. A PVC is optional; if shared across replicas, its access mode
-must support their placement.
+must support their placement and coherent POSIX advisory file locks.
 
 `work_root` is a configurable absolute scratch parent. Per-stage directories are
 removed on normal completion/cancellation and reconstructed from PostgreSQL when
-needed. A forced kill or OOM can leave abandoned scratch until pod deletion or
-operator cleanup; `emptyDir` survives container restarts within the same pod. **Scratch needs no PVC. PostgreSQL
+needed. After a forced kill or OOM, maintenance reclaims marked command scratch only
+after PostgreSQL has fenced the command and no process holds its filesystem
+lock. It leaves active work and unmarked directories alone; `emptyDir` survives
+container restarts within the same pod. **Scratch needs no PVC. PostgreSQL
 requires persistence and backups.** Checkpoints contain private source, skill
 snapshots and model history and can be large; provision database storage and I/O
 accordingly. Archives stream between scratch and chunked PostgreSQL storage, so
@@ -304,10 +312,16 @@ a repository is not forced into one database value or one in-memory archive.
 Source/skills/evidence are archived once per stage; subsequent agent checkpoints
 store only changing agent state. State polling reads references, not archive
 contents. Superseded or unattached snapshots are removed when commands advance
-or terminate; snapshots referenced by historical commands remain. Historical runs
-are not automatically deleted in this version.
+or terminate; snapshots referenced by historical commands remain. Historical runs are retained by default. Optional `STOOPWATCH_HISTORY_RETENTION_DAYS`
+enables retention; it protects active work and pending or unresolved callback deliveries.
+Deletion removes Stoopwatch history and unreferenced snapshots, not Sentry-owned
+mirror records. Sentry may still list an expired run; opening it returns an explicit
+missing-state response instead of showing another run.
 
 ## Operations
+
+See the [operator guide](docs/operations.md) for callback settlement, optional
+history retention, deletion and safe scratch reclamation.
 
 Useful JSON lifecycle/error messages go to **STDOUT**: queued, started, completed,
 failed, cancellation and lease expiry. Completion includes duration, model/tool
@@ -315,8 +329,11 @@ calls and token usage. Safe model failures retain HTTP status, finish reason and
 exception classification. Logs omit prompts, source, event bodies and credentials;
 there are no successful per-tool or per-token info messages.
 
-Native result/callback delivery retries separately from model execution. The
-panel shows delivery failures, and same-run refinement waits until settlement.
+Native result/callback delivery retries transient failures separately from model
+execution. Permanent rejections (including deleted issues/mirrors and revoked
+access) become visible dead letters instead of retrying forever. The panel shows
+the safe reason; an operator can retry or abandon delivery. Active delivery
+blocks same-run refinement, but a settled dead letter does not.
 Callbacks are at least once: a lost acknowledgement can repeat a native Sentry
 webhook/notification, though it does not repeat a model call.
 
@@ -326,7 +343,7 @@ monitoring entries in the configuration JSON are required:
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.5.0a1
+STOOPWATCH_RELEASE=stoopwatch@0.6.0a1
 ```
 
 The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also
@@ -364,9 +381,10 @@ See [acceptance evidence](ACCEPTANCE.md), [architecture](IMPLEMENTATION.md) and
 [agent runtime](AGENT_RUNTIME.md). Local PostgreSQL/Git/HTTP/Django fixtures and
 live model tests do not establish installed-Sentry or Kubernetes acceptance.
 
-Release **0.5.0a1** requires matching backend/shim wheels and stock Sentry
-**26.11.0**. Database/configuration **schema version 2** remains the current
-contract; schema 1 is rejected without changing or deleting its data. There are
+Release **0.6.0a1** requires matching backend/shim wheels and stock Sentry
+**26.11.0**. The store uses **schema 3** and model configuration uses **schema 2**. Older
+store schemas are rejected without changing or deleting their data. Use a fresh
+Stoopwatch database for this release; there is no migration or compatibility layer. There are
 no legacy HTTP or credential aliases. Do not mix application versions across
 replicas. A Sentry image carrying earlier Stoopwatch source edits must be replaced
 with an unmodified upstream base plus its useful independent additions and this

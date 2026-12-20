@@ -1,13 +1,20 @@
 /** Read-only organization navigation; all run mutations stay in the native issue UI. */
-export function nativeIssueUrl(organization, issueId, runId) {
+export function nativeIssueUrl(organization, issueId) {
   if (!/^[0-9]+$/.test(String(issueId))) throw new Error("Sentry returned an invalid issue identifier.");
   const base = `/organizations/${encodeURIComponent(organization)}/issues/${issueId}/autofix/`;
-  return runId ? `${base}?explorerRunId=${encodeURIComponent(runId)}` : base;
+  return base;
 }
 
-export function projectSettingsUrl(organizationId, projectId) {
+export function savedRunUrl(organization, issueId, runId) {
+  if (!/^[0-9]+$/.test(String(issueId)) || typeof runId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) {
+    throw new Error("Sentry returned an invalid investigation identifier.");
+  }
+  return `/stoopwatch/${encodeURIComponent(organization)}/issues/${issueId}/?run=${encodeURIComponent(runId)}`;
+}
+
+export function projectSettingsUrl(organization, projectId) {
   if (!/^[0-9]+$/.test(String(projectId))) throw new Error("Sentry returned an invalid project identifier.");
-  return `/stoopwatch/${encodeURIComponent(organizationId)}/projects/${projectId}/settings/`;
+  return `/stoopwatch/${encodeURIComponent(organization)}/projects/${projectId}/settings/`;
 }
 
 export function paginationLinks(header, endpoint, origin) {
@@ -47,7 +54,7 @@ export class HubApi {
 export class HunchHub {
   constructor(root, win = window, api = new HubApi(win.location.origin)) {
     this.root = root; this.doc = root.ownerDocument; this.win = win; this.api = api;
-    this.organization = root.dataset.organization; this.organizationId = root.dataset.organizationId;
+    this.organization = root.dataset.organization;
     this.collections = Object.fromEntries(["runs", "issues", "projects"].map(name => [name, {
       endpoint: root.dataset[name], url: root.dataset[name], pages: {}, request: null,
     }]));
@@ -91,14 +98,14 @@ export class HunchHub {
   row(name, item) {
     const row = this.element("li"), main = this.element("div", "result-main"), actions = this.element("div", "result-actions");
     const projectId = name === "projects" ? item.id : name === "runs" ? item.projectId : item.project?.id;
-    const settings = projectId ? projectSettingsUrl(this.organizationId, projectId) : null;
+    const settings = projectId ? projectSettingsUrl(this.organization, projectId) : null;
     if (name === "projects") {
       main.append(this.link(item.slug || item.name || `Project ${item.id}`, settings, "result-title"));
       main.append(this.element("p", "result-meta", item.name && item.name !== item.slug ? item.name : "Models, repositories, skills and tools"));
     } else {
       const issueId = name === "runs" ? item.groupId : item.id;
       const title = item.title || item.shortId || `Issue ${issueId}`;
-      main.append(this.link(title, nativeIssueUrl(this.organization, issueId, name === "runs" ? item.id : null), "result-title"));
+      main.append(this.link(title, (name === "runs" ? savedRunUrl(this.organization, issueId, item.id) : nativeIssueUrl(this.organization, issueId)), "result-title"));
       const parts = [name === "runs" ? `Issue ${issueId}` : item.shortId, name === "issues" ? item.project?.slug : null].filter(Boolean);
       const timestamp = name === "runs" ? item.lastTriggeredAt : item.lastSeen;
       const date = new Date(typeof timestamp === "string" ? timestamp : Number.NaN);

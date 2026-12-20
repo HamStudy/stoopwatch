@@ -39,7 +39,7 @@ CREATE SCHEMA IF NOT EXISTS stoopwatch;
 CREATE TABLE IF NOT EXISTS stoopwatch.schema_version (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL
 );
-INSERT INTO stoopwatch.schema_version VALUES (true, 2) ON CONFLICT DO NOTHING;
+INSERT INTO stoopwatch.schema_version VALUES (true, 3) ON CONFLICT DO NOTHING;
 """
 
 SCHEMA = """
@@ -157,7 +157,7 @@ class Store:
                 # deliberately not migrated into this native protocol store.
                 await connection.execute(VERSION_SCHEMA)
                 row = await (await connection.execute("SELECT version FROM stoopwatch.schema_version")).fetchone()
-                if row["version"] != 2:
+                if row["version"] != 3:
                     raise StoopwatchError("conflict", "Unsupported Stoopwatch store schema version")
                 fresh = await (await connection.execute("SELECT to_regclass('stoopwatch.runs') IS NULL AS fresh")).fetchone()
                 await connection.execute(SCHEMA)
@@ -442,6 +442,7 @@ class Store:
                     "completed_stage": run["completed_stage"], "owner_user_id": run["owner_user_id"],
                     "artifacts": run["artifacts"], "updated_at": run["updated_at"].isoformat(),
                     "native_delivery_pending": await self.native.pending(connection, run_id),
+                    "native_delivery_status": await self.native.delivery_status(connection, run_id),
                     "native_stopping_point": await self.native.stopping_point(connection, run_id),
                     "native_delivery_error": await self.native.delivery_error(connection, run_id), "commands": [
                         {"id": str(row["id"]), "stage": row["stage"], "status": row["status"], "revision": row["revision"],
@@ -457,6 +458,94 @@ class Store:
                     "artifacts": run["artifacts"], "completed_stage": run["completed_stage"],
                     "checkpoint": run["checkpoint"], "command_checkpoint": command["checkpoint"],
                     "payload": command["payload"]}
+
+    @staticmethod
+    async def _delete_history(connection, run, *, retention_days=None):
+        """The caller holds the run lock; lock callbacks before testing them.
+
+        This lock order also serializes admission and operator settlement. Live
+        deliveries can neither be deleted mid-request nor claimed after deletion.
+        Dead letters remain evidence until an operator resolves or abandons them.
+        """
+        if run["status"] in {"queued", "running"}:
+            if retention_days is not None:
+                return None
+            raise StoopwatchError("conflict", "Active runs cannot be deleted")
+        commands = await (await connection.execute(
+            "SELECT status FROM stoopwatch.commands WHERE run_id=%s", (run["id"],))).fetchall()
+        if any(command["status"] in {"queued", "running"} for command in commands):
+            if retention_days is not None:
+                return None
+            raise StoopwatchError("conflict", "Active commands cannot be deleted")
+        deliveries = await (await connection.execute(
+            "SELECT n.delivery_status,n.updated_at,(n.lease_until>clock_timestamp()) AS leased FROM stoopwatch.native_requests n "
+            "JOIN stoopwatch.commands c ON c.id=n.command_id WHERE c.run_id=%s FOR UPDATE OF n",
+            (run["id"],))).fetchall()
+        if any(row["delivery_status"] not in {"done", "abandoned"} or row["leased"] for row in deliveries):
+            if retention_days is not None:
+                return None
+            raise StoopwatchError("conflict", "Resolve or explicitly abandon outstanding callbacks before deleting this run")
+        if retention_days is not None:
+            cutoff = await (await connection.execute(
+                "SELECT clock_timestamp()-%s*interval '1 day' AS cutoff", (retention_days,))).fetchone()
+            if run["updated_at"] >= cutoff["cutoff"] or any(row["updated_at"] >= cutoff["cutoff"] for row in deliveries):
+                return None
+        counts = await (await connection.execute(
+            "SELECT count(*) AS snapshots,COALESCE(sum(byte_count),0) AS snapshot_bytes "
+            "FROM stoopwatch.snapshots WHERE run_id=%s", (run["id"],))).fetchone()
+        await connection.execute("DELETE FROM stoopwatch.native_requests WHERE command_id IN "
+                                 "(SELECT id FROM stoopwatch.commands WHERE run_id=%s)", (run["id"],))
+        await connection.execute("DELETE FROM stoopwatch.snapshots WHERE run_id=%s", (run["id"],))
+        await connection.execute("DELETE FROM stoopwatch.cancellations WHERE run_id=%s", (run["id"],))
+        await connection.execute("DELETE FROM stoopwatch.commands WHERE run_id=%s", (run["id"],))
+        await connection.execute("DELETE FROM stoopwatch.runs WHERE id=%s", (run["id"],))
+        return {"run_id": run["id"], "organization_id": run["organization_id"], "commands": len(commands), **counts}
+
+    async def delete_run(self, organization_id, run_id, expected_revision):
+        """Explicit deployment-admin deletion, fenced against new work."""
+        async with self.pool.connection() as connection:
+            run = await (await connection.execute(
+                "SELECT * FROM stoopwatch.runs WHERE organization_id=%s AND id=%s FOR UPDATE",
+                (organization_id, run_id))).fetchone()
+            if run is None:
+                raise StoopwatchError("not_found", "The run was not found in this organization")
+            if run["revision"] != expected_revision:
+                raise StoopwatchError("conflict", "Deletion requires the current run revision")
+            return await self._delete_history(connection, run)
+
+    async def prune_history(self, retention_days):
+        """Delete one eligible run per transaction, without a history size cap.
+
+        Re-evaluate age and callbacks after taking locks: concurrent replicas,
+        a new stage, or an operator retry must never race a stale selection.
+        """
+        _lease(retention_days)
+        deleted = []
+        while True:
+            async with self.pool.connection() as connection:
+                run = await (await connection.execute(
+                    "SELECT r.* FROM stoopwatch.runs r WHERE r.status IN ('completed','failed','cancelled') "
+                    "AND r.updated_at<clock_timestamp()-%s*interval '1 day' "
+                    "AND NOT EXISTS(SELECT 1 FROM stoopwatch.commands c WHERE c.run_id=r.id AND c.status IN ('queued','running')) "
+                    "AND NOT EXISTS(SELECT 1 FROM stoopwatch.native_requests n JOIN stoopwatch.commands c ON c.id=n.command_id "
+                    "WHERE c.run_id=r.id AND (n.delivery_status NOT IN ('done','abandoned') "
+                    "OR n.updated_at>=clock_timestamp()-%s*interval '1 day')) "
+                    "ORDER BY r.updated_at,r.id FOR UPDATE OF r SKIP LOCKED LIMIT 1",
+                    (retention_days, retention_days))).fetchone()
+                if run is None:
+                    return deleted
+                # Callback settlement takes the same run lock. A claimed pending
+                # callback is excluded above; no pending transition can now race.
+                if result := await self._delete_history(connection, run, retention_days=retention_days):
+                    deleted.append(result)
+
+    async def scratch_is_abandoned(self, command_id, revision):
+        async with self.pool.connection() as connection:
+            row = await (await connection.execute(
+                "SELECT status,revision FROM stoopwatch.commands WHERE id=%s", (command_id,))).fetchone()
+        # Missing commands were deleted only after terminal state. An expired
+        # lease alone is insufficient; normal recovery must first fence it.
+        return row is None or (row["status"] in {"completed", "failed", "cancelled"} and row["revision"] > revision)
 
     async def cancel(self, scope: Scope, run_id: int, principal: Principal, expected_revision: int,
                      request_id: UUID | None = None) -> dict:

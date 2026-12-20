@@ -3,6 +3,7 @@
 from django.middleware.csrf import get_token
 from django.urls import re_path
 
+from .browser_urls import organization_segment
 from .native_dispatch import command_body, repository_state
 from .native_explorer import build_explorer_urlpatterns
 from .permissions import InvestigationWriteVisibility, ProjectInvestigationVisibility
@@ -54,7 +55,8 @@ def build_native_urlpatterns(host):
             if not isinstance(result.get("ready"), bool) or not isinstance(result.get("problems"), list):
                 raise ValueError("Invalid Hunch setup response")
             native = host.native_setup_details(request, group)
-            settings_url = f"/stoopwatch/{group.project.organization_id}/projects/{group.project_id}/settings/?popup=1"
+            organization = organization_segment(getattr(group, "organization", None), group.project.organization_id)
+            settings_url = f"/stoopwatch/{organization}/projects/{group.project_id}/settings/?popup=1"
             return private_response({**native,
                 "integration": {"ok": result["ready"], "reason": None if result["ready"] else "hunch_configuration_required"},
                 "billing": billing_gate(), "autofixEnabled": False,

@@ -81,7 +81,7 @@ function pageFixture(api = {}) {
   const nodes = new Map();
   const node = id => { if (!nodes.has(id)) nodes.set(id, {value: "Context remains", textContent: "", hidden: false, disabled: false, dataset: {}, replaceChildren() {}, append() {}}); return nodes.get(id); };
   const document = {hidden: false, getElementById: node, createElement: () => ({set textContent(value) {this.text = value;}, append() {}})};
-  const win = {crypto: {randomUUID: () => "uuid"}, setTimeout: () => 1, clearTimeout() {}, location: {origin: "http://fixture"}, confirm: () => false};
+  const win = {crypto: {randomUUID: () => "uuid"}, setTimeout: () => 1, clearTimeout() {}, location: {origin: "http://fixture", href: "http://fixture/stoopwatch/org/issues/71/"}, history: {replaceState() {}}, confirm: () => false};
   const page = new HunchPage({dataset: {userId: "7"}, ownerDocument: document}, win, api);
   page.setup = setup; page.state = state(); page.loaded = true;
   page.renderReport = value => {page.renderedReport = value;};
@@ -138,37 +138,47 @@ test("launcher resolves ordinary issue routes and preserves org and issue across
   assert.equal(issueLocation("/settings/team/"), null);
 });
 
-test("launcher owns only its host, follows SPA route/toolbar replacement, and respects blocked popups", () => {
-  let callback, nextFrame, opened, prevented = false;
-  const events = new Map();
-  const makeNode = () => ({attributes: {}, isConnected: false, children: [], setAttribute(key, value) {this.attributes[key] = value;},
-    addEventListener(type, fn) {this[type] = fn;}, append(...children) {for (const child of children) {child.parentNode = this; child.isConnected = true; this.children.push(child);}},
-    querySelector(selector) {return selector === "button" ? {} : this.children.find(child => child.tag === "a");},
-    attachShadow() {this.shadowRoot = makeNode(); return this.shadowRoot;}, remove() {this.isConnected = false; this.removed = true;}});
-  let toolbar = makeNode();
-  const doc = {body: {}, getElementById: () => null, querySelectorAll: () => [toolbar], createElement: tag => Object.assign(makeNode(), {tag}), removeEventListener() {}};
-  const win = {location: {pathname: "/organizations/team/issues/71/"}, MutationObserver: class {constructor(fn) {callback = fn;} observe() {} disconnect() {}},
-    requestAnimationFrame(fn) {nextFrame = fn; return 1;}, cancelAnimationFrame() {}, addEventListener(type, fn) {events.set(type, fn);}, removeEventListener(type) {events.delete(type);},
-    open(url) {opened = url; return null;}};
-  const cleanup = installLauncher(doc, win); nextFrame();
+function launcherFixture({navigation = true, body = true} = {}) {
+  const handlers = new Map(), frames = [], callbacks = new Map(); let opened = null;
+  const events = target => ({addEventListener(name, fn) {handlers.set(`${target}:${name}:${handlers.size}`, fn);}, removeEventListener(name, fn) {for (const [key, value] of handlers) if (key.startsWith(`${target}:${name}:`) && value === fn) handlers.delete(key);}});
+  const node = tag => ({tag, attributes: {}, isConnected: false, children: [], setAttribute(key, value) {this.attributes[key] = value;},
+    addEventListener(name, fn) {this[name] = fn;}, append(...items) {for (const item of items) {item.parentNode = this; item.isConnected = true; this.children.push(item);}},
+    replaceChildren(...items) {this.children = []; this.append(...items);}, getElementById(id) {for (const item of this.children) {if (item.id === id) return item; const found = item.getElementById?.(id); if (found) return found;} return null;},
+    attachShadow() {this.shadowRoot = node("shadow"); return this.shadowRoot;}, remove() {this.isConnected = false; this.removed = true;}});
+  const doc = {body: body ? node("body") : null, getElementById: () => null, createElement: node, ...events("doc")};
+  const win = {__initialData: {isAuthenticated: true, sentryMode: "SELF_HOSTED", stoopwatch: {nativeSeerScope: true}},
+    location: {origin: "https://fixture", pathname: "/organizations/team/issues/71/", search: "", href: "https://fixture/organizations/team/issues/71/", reload() {callbacks.set("reload", true);}},
+    MutationObserver: class {constructor(fn) {callbacks.set("mutation", fn);} observe() {callbacks.set("observed", true);} disconnect() {}},
+    requestAnimationFrame(fn) {frames.push(fn); return frames.length;}, cancelAnimationFrame() {}, ...events("win"),
+    fetch: async () => ({ok: true, json: async () => ({stoopwatch: setup})}), open(url) {opened = url; return null;}};
+  if (navigation) win.navigation = events("navigation");
+  const emit = (target, name) => {for (const [key, fn] of [...handlers]) if (key.startsWith(`${target}:${name}:`)) fn();};
+  return {doc, win, handlers, callbacks, frames, node, emit, opened: () => opened, flush: () => {while (frames.length) frames.shift()();}};
+}
+
+test("launcher mounts owned body UI and tracks URL events without native DOM inspection", () => {
+  const fixture = launcherFixture(), {doc, win, flush, emit} = fixture;
+  const cleanup = installLauncher(doc, win); flush();
   assert.equal(installLauncher(doc, win), cleanup);
-  const host = toolbar.children[0], link = host.shadowRoot.querySelector("a"); assert.equal(link.href, "/stoopwatch/team/issues/71/");
-  link.click({button: 0, preventDefault() {prevented = true;}}); assert.equal(opened, link.href); assert.equal(prevented, false);
+  const host = doc.body.children[0], link = host.shadowRoot.getElementById("tools");
+  assert.equal(link.href, "/stoopwatch/team/issues/71/"); assert.equal(fixture.callbacks.has("observed"), false);
+  let prevented = false;
+  link.click({button: 0, preventDefault() {prevented = true;}}); assert.equal(fixture.opened(), link.href); assert.equal(prevented, false);
   win.open = () => ({focus() {}}); link.click({button: 0, preventDefault() {prevented = true;}}); assert.equal(prevented, true);
-  toolbar = makeNode(); win.location.pathname = "/organizations/team/issues/72/"; callback(); nextFrame();
-  assert.equal(toolbar.children[0], host); assert.equal(link.href, "/stoopwatch/team/issues/72/");
-  win.location.pathname = "/organizations/team/issues/"; events.get("popstate")(); nextFrame(); assert.equal(host.removed, true);
-  cleanup(); assert.equal(events.size, 0);
+  win.location.pathname = "/organizations/team/issues/72/"; win.location.href = "https://fixture/organizations/team/issues/72/";
+  emit("navigation", "currententrychange"); flush(); assert.equal(link.href, "/stoopwatch/team/issues/72/");
+  assert.equal(doc.body.children.length, 1);
+  cleanup(); assert.equal(host.removed, true); assert.equal(fixture.handlers.size, 0);
 });
 
-test("launcher can load from the stock head before body exists and cleans up its ready listener", () => {
-  const events = new Map(); let observed = 0, frames = 0;
-  const doc = {body: null, getElementById: () => null, addEventListener(type, callback) {events.set(type, callback);}, removeEventListener(type) {events.delete(type);}};
-  const win = {MutationObserver: class {observe(body) {assert.ok(body); observed++;} disconnect() {}},
-    requestAnimationFrame() {frames++; return 1;}, cancelAnimationFrame() {}, addEventListener() {}, removeEventListener() {}};
-  const cleanup = installLauncher(doc, win); assert.equal(observed, 0); assert.equal(frames, 0);
-  doc.body = {}; events.get("DOMContentLoaded")(); assert.equal(observed, 1); assert.equal(frames, 1);
-  cleanup(); assert.equal(events.size, 0);
+test("legacy route observation reads only URLs and waits for body", () => {
+  const fixture = launcherFixture({navigation: false, body: false});
+  const cleanup = installLauncher(fixture.doc, fixture.win);
+  assert.equal(fixture.callbacks.has("observed"), false); assert.equal(fixture.frames.length, 0);
+  fixture.doc.body = fixture.node("body"); fixture.emit("doc", "DOMContentLoaded"); fixture.flush();
+  assert.equal(fixture.callbacks.get("observed"), true);
+  fixture.callbacks.get("mutation")(); assert.equal(fixture.frames.length, 0, "Unchanged URL never schedules native DOM work");
+  cleanup(); assert.equal(fixture.handlers.size, 0);
 });
 
 test("report fields use the shared safe Markdown renderer while source IDs and commands remain literal", () => {
@@ -248,4 +258,45 @@ test("anonymous and pending native setup documents do not enter scope-reload loo
     {sentryMode: "SELF_HOSTED", isAuthenticated: true, user: {isSuperuser: true}, needsUpgrade: true},
     {sentryMode: "SELF_HOSTED", isAuthenticated: true, user: {isSuperuser: true}, shouldShowBeaconConsentPrompt: true},
   ]) assert.equal(installScopeNavigation({}, {__initialData: config}).check, undefined);
+});
+
+test("customer-domain issue paths derive scope only from Sentry bootstrap identity", () => {
+  const config = {customerDomain: {subdomain: "team"}};
+  assert.deepEqual(issueLocation("/issues/71/autofix/", config), {organization: "team", issue: "71", href: "/stoopwatch/team/issues/71/"});
+  assert.equal(nativeSeerScope("/issues/71/autofix/", "", config), true);
+  assert.equal(issueLocation("/issues/71/autofix/"), null);
+});
+
+test("saved-run transport forwards exact native UUID instead of silently showing latest", async () => {
+  const calls = [];
+  const api = new HunchApi({api: "/native/", selectedRun: "c4f417fe-7a90-44d1-a36f-cd15342b0ab1"}, async url => {
+    calls.push(url); return {ok: true, json: async () => response(state())};
+  });
+  await api.state();
+  assert.equal(calls[0], "/native/?mode=explorer&sentry_run_id=c4f417fe-7a90-44d1-a36f-cd15342b0ab1");
+});
+
+
+test("handoff state stays readable and retries the packaging stage without a new investigation", () => {
+  const value = state({current_stage: "handoff", status: "failed"});
+  assert.equal(hunchState(response(value)).current_stage, "handoff");
+  assert.equal(new PendingAction(() => "uuid").body("retry", value, "").step, "code_changes");
+});
+
+
+test("lost admission from a saved run checks latest identity without replaying the command", async () => {
+  const oldId = "11111111-1111-4111-8111-111111111111", latestId = "22222222-2222-4222-8222-222222222222", acceptedId = "33333333-3333-4333-8333-333333333333";
+  let posts = 0, current = latestId; const reads = [];
+  const {page, win} = pageFixture({
+    start: async () => {posts++; throw new HunchError("Connection interrupted", 0, true);}, setup: async () => setup,
+    state: async options => {reads.push(options); return state({sentry_run_id: options?.latest ? current : oldId});},
+  });
+  page.selectedRun = oldId; page.state = state({sentry_run_id: oldId});
+  await page.perform("start");
+  assert.equal(posts, 1); assert.equal(page.uncertainStart.previousRun, latestId); assert.ok(page.uncertainStart.checked);
+  assert.deepEqual(reads, [{latest: true}, {latest: true}]);
+  let replaced; win.history.replaceState = (_data, _title, url) => {replaced = url;};
+  current = acceptedId; await page.refresh();
+  assert.equal(page.uncertainStart, null); assert.equal(page.api.selectedRun, acceptedId);
+  assert.equal(new URL(replaced).searchParams.get("run"), acceptedId); assert.equal(posts, 1);
 });

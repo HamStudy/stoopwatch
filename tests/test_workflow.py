@@ -341,3 +341,158 @@ async def test_mutated_source_cannot_be_exported_as_the_original_commit(database
         assert not list(settings.work_root.iterdir())
     finally:
         await store.close()
+
+
+async def test_inspected_event_stays_pinned_on_resume_and_refreshes_for_a_new_stage(database, settings, project_bridge):
+    from test_agent import report
+
+    from stoopwatch.capabilities.hunch.agent import AgentResult
+    from stoopwatch.capabilities.hunch.agent_process import _tools
+    from stoopwatch.capabilities.hunch.report import InvestigationReport
+
+    current_event = {"eventID": "a" * 32, "projectID": "59", "groupID": "71"}
+    current_instructions = ["Original repository guidance"]
+    original_call = project_bridge.call
+    reads, observed_inputs = [], []
+
+    async def evidence(scope, principal, operation):
+        if operation == "event":
+            reads.append(current_event["eventID"])
+            return dict(current_event)
+        result = await original_call(scope, principal, operation)
+        if operation == "repositories":
+            result["repositories"][0]["instructions"] = current_instructions[0]
+        return result
+
+    class ReadingRunner:
+        async def run(self, request, **callbacks):
+            sources = {}
+            read_source = _tools(request, sources)[1]
+            observed_inputs.append(({path.relative_to(request.workspace).as_posix(): path.read_bytes()
+                                     for path in (request.workspace / "evidence").rglob("*") if path.is_file()}, request.prompt))
+            for path in observed_inputs[-1][0]:
+                read_source(path)
+            read_source("./evidence/event.json")
+            await callbacks["on_checkpoint"](b"{}")
+            return AgentResult("Observed event", {}, {"sources": sources},
+                InvestigationReport.model_validate(report(source="./evidence/event.json")))
+
+    project_bridge.call = evidence
+    store = Store(database, {"hunch": DEFINITION})
+    await store.open()
+    try:
+        accepted = await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage=Stage.INVESTIGATE), PRINCIPAL)
+        job = await store.claim("fixture-worker", 60)
+        workflow = Workflow(settings, store, project_bridge, None, Activity(stream=io.StringIO()),
+                            runner=ReadingRunner(), broker_factory=Broker)
+        first, _ = await workflow.run(job)
+        assert first["context"]["event_id"] == "a" * 32
+        current_event["eventID"] = "b" * 32
+        current_instructions[0] = "Changed repository guidance"
+        settings.projects[0] = settings.projects[0].model_copy(update={"instructions": "Changed project guidance"})
+        resumed, checkpoint = await workflow.run(job)
+        assert resumed["context"]["event_id"] == "a" * 32
+        assert resumed["context"]["collected_at"] == first["context"]["collected_at"]
+        assert reads == ["a" * 32]
+        assert observed_inputs[0] == observed_inputs[1], "Every evidence byte and the prompt must survive same-command resume"
+        await store.complete(job, resumed, checkpoint=checkpoint)
+        run = await store.read(SCOPE, accepted.run_id)
+        await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage=Stage.REFINE,
+                           run_id=accepted.run_id, expected_revision=run["revision"]), PRINCIPAL)
+        new_job = await store.claim("fixture-worker", 60)
+        current_instructions[0] = None
+        refined, _ = await workflow.run(new_job)
+        assert refined["context"]["event_id"] == "b" * 32
+        assert reads == ["a" * 32, "b" * 32]
+        assert "evidence/instructions-1.txt" not in observed_inputs[-1][0], "New stages must remove stale guidance"
+    finally:
+        await store.close()
+
+
+async def test_cross_project_telemetry_is_reauthorized_before_resume_and_continuation(database, settings, project_bridge):
+    from test_agent import report
+
+    from stoopwatch.capabilities.hunch.agent import AgentResult
+    from stoopwatch.capabilities.hunch.report import InvestigationReport
+
+    revoked, executions = [False], []
+
+    async def authorize_projects(scope, principal, projects):
+        assert set(projects) == {59, 60}
+        if revoked[0]:
+            raise StoopwatchError("forbidden", "Trace project access revoked")
+
+    async def evidence_rpc(scope, principal, operation, arguments):
+        assert operation == "get_trace_waterfall"
+        return {"trace": [{"project_id": 59, "children": [{"project_id": 60}]}]}
+
+    class Runner:
+        async def run(self, request, **callbacks):
+            executions.append(request.stage)
+            result = await callbacks["on_evidence"]("get_trace_waterfall", {"trace_id": "a" * 32})
+            sources = {result["source_id"]: result["provenance"]}
+            (request.state_dir / "agent.json").write_text(json.dumps({"sources": sources}))
+            await callbacks["on_checkpoint"](b"{}")
+            return AgentResult("Trace evidence", {}, {"sources": sources},
+                               InvestigationReport.model_validate(report(source=result["source_id"])))
+
+    project_bridge.authorize_evidence_projects = authorize_projects
+    project_bridge.evidence_rpc = evidence_rpc
+    store = Store(database, {"hunch": DEFINITION})
+    await store.open()
+    try:
+        accepted = await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage=Stage.INVESTIGATE), PRINCIPAL)
+        job = await store.claim("fixture-worker", 60)
+        workflow = Workflow(settings, store, project_bridge, None, Activity(stream=io.StringIO()), runner=Runner(), broker_factory=Broker)
+        result, checkpoint = await workflow.run(job)
+        assert result["evidence_project_ids"] == [59, 60]
+        revoked[0] = True
+        with pytest.raises(StoopwatchError, match="Trace project access revoked"):
+            await workflow.run(job)
+        await store.complete(job, result, checkpoint=checkpoint)
+        run = await store.read(SCOPE, accepted.run_id)
+        await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage=Stage.REFINE,
+                           run_id=accepted.run_id, expected_revision=run["revision"]), PRINCIPAL)
+        next_job = await store.claim("fixture-worker", 60)
+        with pytest.raises(StoopwatchError, match="Trace project access revoked"):
+            await workflow.run(next_job)
+        assert executions == ["investigate"]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("read_event", [False, True])
+async def test_collected_or_empty_read_event_is_never_claimed_as_inspected(database, settings, project_bridge, read_event):
+    from test_agent import report
+
+    from stoopwatch.capabilities.hunch.agent import AgentResult
+    from stoopwatch.capabilities.hunch.agent_process import _tools
+    from stoopwatch.capabilities.hunch.report import InvestigationReport
+
+    original_call = project_bridge.call
+
+    async def evidence(scope, principal, operation):
+        if operation == "event":
+            return {"eventID": "a" * 32, "projectID": "59", "groupID": "71"}
+        return await original_call(scope, principal, operation)
+
+    class Runner:
+        async def run(self, request, **_callbacks):
+            sources = {}
+            if read_event:
+                _tools(request, sources)[1]("evidence/event.json", length=0)
+            return AgentResult("Issue-level report", {}, {"sources": sources},
+                               InvestigationReport.model_validate(report()))
+
+    project_bridge.call = evidence
+    store = Store(database, {"hunch": DEFINITION})
+    await store.open()
+    try:
+        await store.submit(StageRequest(request_id=uuid4(), scope=SCOPE, capability="hunch", stage=Stage.INVESTIGATE), PRINCIPAL)
+        job = await store.claim("fixture-worker", 60)
+        result, _ = await Workflow(settings, store, project_bridge, None, Activity(stream=io.StringIO()),
+                                   runner=Runner(), broker_factory=Broker).run(job)
+        assert result["context"]["collected_event_id"] == "a" * 32
+        assert result["context"]["event_id"] is None
+    finally:
+        await store.close()

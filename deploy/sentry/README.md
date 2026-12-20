@@ -1,6 +1,6 @@
 # Install Stoopwatch alongside stock Sentry
 
-Use matching **0.5.0a1** backend and shim wheels with **Sentry 26.11.0**. No Sentry
+Use matching **0.6.0a1** backend and shim wheels with **Sentry 26.11.0**. No Sentry
 source edits, compiled-asset replacement, frontend build or runtime monkey-patch
 is part of this installation.
 
@@ -73,17 +73,19 @@ The configuration:
   URLconf. Compose an existing custom URLconf explicitly if you already have one.
 - Adds `/stoopwatch/assets/launcher.js` to the existing `INJECTED_SCRIPT_ASSETS`
   list. Stock Sentry renders it with its normal CSP nonce. This extension adds
-  Hunch attribution/tools, routes configuration and code handoffs to owned pages,
+  Hunch attribution/tools, opens owned tools/settings pages and identifies native code actions as handoffs,
   preserves self-hosted health alerts, and scopes native diagnostics separately.
 - Configures `StoopwatchDjangoTemplates` while preserving the original engine's
   alias, options, loaders and directories. It adapts browser `isSelfHosted` only
   for authenticated native issue/Seer documents; `/api/client-config/` applies the
   same rule. Server `SENTRY_MODE`, browser `sentryMode`/`isOnPremise` and all
   permissions remain unchanged. Crossing the scope performs a full navigation.
-- Enables `autofix-page`, `seer-added`, `seer-primary-nav` and `seer-automations`.
+- Enables `autofix-page`, `seer-added`, `seer-primary-nav`, `seer-public-rpc` and `seer-automations`.
   The last flag exposes the native main Seer link; its destination is Hunch's hub,
-  and scheduled workflow APIs explicitly refuse unsupported operations. It does
-  not enable a scheduler or change organization `openMembership`.
+  and scheduled workflow APIs explicitly refuse unsupported operations. Scheduled
+  execution is explicitly disabled; organization `openMembership` is unchanged.
+  The navigation flag also gates existing metric-triggered workflows, so enabled
+  native workflow configurations must be disabled before using this service.
 - Points `SEER_AUTOFIX_URL` at the backend and enables signed viewer propagation.
 - Adds callback/SCM verification keys while retaining existing rotation keys,
   enables the native SCM Git endpoint, and selects step-by-step investigation
@@ -114,7 +116,7 @@ they do not launch a second summarizer.
 Use [config.example.json](../../config.example.json) through
 `STOOPWATCH_CONFIG_JSON` or `STOOPWATCH_CONFIG`. Provision a dedicated PostgreSQL
 database/user and persistent backups; it may use the same PostgreSQL server as
-Sentry, but must not reuse Sentry's database/schema. Set `work_root` to a writable
+Sentry, but must not reuse Sentry's database/schema. Set `STOOPWATCH_WORK_ROOT` (or JSON `work_root`) to a writable
 volume with sufficient space for source trees, archives and concurrent work.
 Scratch can be ephemeral and per-pod. Multiple replicas share the database,
 signing keys, settings encryption key and deployment configuration. The
@@ -128,8 +130,8 @@ need not be separate Kubernetes secrets. Database/signing/encryption/SCM keys
 remain infrastructure secrets. Monitoring uses `STOOPWATCH_ERROR_DSN`,
 `STOOPWATCH_ENVIRONMENT` and `STOOPWATCH_RELEASE` environment variables.
 
-Database/configuration schema **2** remains the current contract. Schema 1 is
-rejected without migration or data deletion. There are no legacy HTTP or
+Store schema **3** and configuration schema **2** are required. Older stores are
+rejected without migration or data deletion; provision a fresh Stoopwatch database. There are no legacy HTTP or
 credential adapters; use matching application versions across all replicas.
 
 ## Verify the integration
@@ -146,7 +148,25 @@ covers installed Sentry login/CSRF, native run mirrors/callbacks, real GitLab an
 submodule access, cancellation, revoked permissions and multiple replicas. It
 also distinguishes actual local evidence from the deployment checks still needed.
 
-The script setting is a stock extension hook; the toolbar anchor and Seer/SCM
-Python interfaces are version-specific integration contracts. Validate them
-against a new upstream version before changing the Sentry image pin. A changed
-upstream contract must be handled in the shim, never by patching Sentry.
+The script setting is a stock extension hook. The extension owns its panel and
+uses browser URL events; it does not match native labels, header markup or React
+internals. Seer transport/state/SCM and client bootstrap fields are internal,
+version-specific Sentry contracts. They can change without notice.
+
+Run Django deployment checks from the configured Sentry Python environment:
+
+```sh
+sentry django check --deploy --tag stoopwatch --database default
+```
+
+The checks report missing settings, incompatible native callable signatures and
+state fields, and warn for untested Sentry versions. With an explicit `--database`
+alias, a separate read-only check rejects enabled native Seer workflow configs;
+run it for every relevant Sentry cell database. Disable conflicting workflows
+through Sentry's native configuration before enabling Stoopwatch. Without the DB
+option, the check warns that conflicts were not inspected. No rows are changed
+and no database query runs at application startup. These checks do not prove frontend
+compatibility. Run the source-oracle and unchanged-asset browser tests in
+[ACCEPTANCE.md](../../ACCEPTANCE.md) before changing the image pin. Handle changed
+contracts in the shim, never by patching Sentry. See the exact remaining browser
+flag effects and integration boundaries in the [audit](../../docs/seer-integration-audit.md).

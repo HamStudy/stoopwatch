@@ -13,7 +13,7 @@ from .domain import Scope, StageRequest, StoopwatchError, StrictModel
 from .providers import validate_profile
 
 HOOK = "sentry.seer.autofix.on_completion_hook.AutofixOnCompletionHook"
-STEPS = {"root_cause": "investigate", "solution": "refine"}
+STEPS = {"root_cause": "investigate", "solution": "refine", "code_changes": "handoff"}
 NATIVE_STATUS = {"queued": "processing", "running": "processing", "completed": "completed",
                  "failed": "error", "cancelled": "error"}
 
@@ -77,7 +77,7 @@ def artifact(key, data, reason):
 
 def project_state(run, principal, *, can_write):
     """Project validated stored reports into native blocks and one Hunch artifact."""
-    current_step = "root_cause" if run["current_stage"] == "investigate" else "solution"
+    current_step = next(step for step, stage in STEPS.items() if stage == run["current_stage"])
     latest = run["artifacts"].get(run["completed_stage"], {})
     report = latest.get("report")
     last_command = run["commands"][-1] if run["commands"] else {}
@@ -88,14 +88,20 @@ def project_state(run, principal, *, can_write):
              "scope": run["scope"], "status": run["status"], "current_stage": run["current_stage"],
              "completed_stage": run["completed_stage"], "owner_user_id": run["owner_user_id"],
              "brief_available": bool(latest.get("brief")), "error": error, "report": report,
+             "event_id": latest.get("context", {}).get("event_id"),
              "repositories": [{key: repository[key] for key in ("repository_id", "external_id", "provider", "full_name",
                  "integration_id", "branch", "commit") if key in repository} for repository in latest.get("repositories", [])],
              "can_refine": bool(owner and can_write and run.get("project_enabled", True) and report and run["status"] in {"completed", "failed"}
                                 and not delivery_pending),
              "can_cancel": bool(owner and can_write and run["status"] in {"queued", "running"}),
              "delivery_pending": delivery_pending,
+             "delivery_status": run.get("native_delivery_status"),
              "delivery_error": ({"kind": run["native_delivery_error"],
-                 "message": "Hunch could not notify Sentry of this result. Delivery will retry automatically."}
+                 "message": ({
+                     "dead_letter": "Callback delivery paused after a permanent rejection. An operator can retry or abandon delivery.",
+                     "abandoned": "An operator abandoned callback delivery for this result.",
+                 }.get(run.get("native_delivery_status"),
+                       "Hunch could not notify Sentry of this result. Delivery will retry automatically."))}
                  if run.get("native_delivery_error") else None)}
     blocks = []
     reports = dict(run["artifacts"])
@@ -108,6 +114,10 @@ def project_state(run, principal, *, can_write):
         reports["refine"] = reports.get("investigate")
         if run["status"] == "completed":
             current_step = "solution"
+    if run.get("native_stopping_point") == "code_changes" and run["completed_stage"] == "refine":
+        reports["handoff"] = reports["refine"]
+        if run["status"] == "completed":
+            current_step = "code_changes"
     for stage, step in STEPS.items():
         result = reports.get(step)
         if result is None:
@@ -117,32 +127,53 @@ def project_state(run, principal, *, can_write):
             native = artifact("root_cause", {"one_line_description": value["summary"],
                 "five_whys": [], "cause": value["diagnosis"],
                 "reproduction_steps": value["reproduction_steps"]}, "Hunch investigation")
-        else:
+        elif stage == "solution":
             native = artifact("solution", {"one_line_summary": value["summary"], "steps": [
                 {"title": f"Step {index}", "description": text}
                 for index, text in enumerate(value["proposed_fix"], 1)]}, "Hunch proposed fix")
+        else:
+            # The stock code card displays the assistant message when there
+            # are no file patches. Hunch's artifact is a document handoff.
+            native = artifact("hunch_handoff", {"brief_available": True}, "Hunch Markdown handoff; no source changes")
         content = (f"## Hunch: root cause\n\n{value['diagnosis']}" if stage == "root_cause" else
                    "## Hunch: proposed fix\n\n" + "\n".join(f"{index}. {text}" for index, text in enumerate(value["proposed_fix"], 1)))
+        if stage == "code_changes":
+            content = handoff_message()
         blocks.append({"id": f"hunch-{run['id']}-{stage}", "timestamp": run["updated_at"], "loading": False,
             "message": {"role": "assistant", "content": content, "metadata": {"step": stage}},
             "artifacts": [native]})
     if error:
         text = error["message"]
     elif run["status"] in {"queued", "running"}:
-        text = "Hunch is investigating the issue." if current_step == "root_cause" else "Hunch is refining the proposed fix."
+        text = {"root_cause": "Hunch is investigating the issue.",
+                "solution": "Hunch is refining the proposed fix.",
+                "code_changes": "Hunch is preparing the Markdown handoff."}[current_step]
     elif not run.get("project_enabled", True):
         text = "Hunch is disabled for this project. Saved evidence is unavailable."
     else:
-        text = "Hunch's investigation brief is ready." if report else "Hunch was cancelled."
+        text = (handoff_message() if report and current_step == "code_changes" else
+                "Hunch's investigation brief is ready." if report else "Hunch was cancelled.")
     blocks.append({"id": f"hunch-{run['id']}-status", "timestamp": run["updated_at"], "loading": False,
         "message": {"role": "assistant", "content": text, "metadata": {"step": current_step}},
         "artifacts": [artifact("hunch", hunch, "Hunch report and available actions")]})
     return {"run_id": run["id"], "blocks": blocks, "status": NATIVE_STATUS[run["status"]],
             "updated_at": run["updated_at"], "owner_user_id": run["owner_user_id"], "repo_pr_states": {},
             "failure_reason": error["kind"] if error else None,
-            # The standard hook reads this internally; it must never advance to
-            # code changes or PR creation, which this capability does not offer.
+            # Stop the native pipeline at the delivered stage. Handoff contains
+            # no patches and must never trigger automatic PR creation.
             "metadata": {**run["scope"], "stopping_point": current_step}}
+
+
+def handoff_message():
+    # Stock SeerMarkdown strips links to routes outside its compiled React
+    # router. Point to the extension's actual controls without inventing a
+    # clickable native route or overriding the Markdown renderer.
+    return ("## Hunch: ready for your coding agent\n\n"
+            "Hunch collected the evidence and proposed a fix. It has not edited source, run tests, "
+            "created a pull request, or launched a coding agent.\n\n"
+            "Open **Hunch tools**, then select **Download hunch.md**, and give the document to "
+            "your chosen coding agent. It contains the findings, proposed changes and verification plan. "
+            "Use Hunch tools to refine the investigation.")
 
 
 class NativeSeer:
@@ -179,10 +210,11 @@ class NativeSeer:
     async def start(self, request, principal):
         service, payload = self.services, request.payload
         if request.feature_id != "autofix" or payload.step not in STEPS:
-            raise StoopwatchError("unsupported", "Hunch supports investigation and proposed fixes; code changes and pull requests are not available")
+            raise StoopwatchError("unsupported", "Hunch supports investigation, proposed fixes and a Markdown handoff; code changes and pull requests are not available")
         if request.ref != request.external_idempotency_key:
             raise StoopwatchError("invalid_request", "The native run reference and idempotency key must match")
-        if payload.stopping_point not in {None, "root_cause", "solution"}:
+        if payload.stopping_point not in {None, "root_cause", "solution"} and not (
+                payload.step == "code_changes" and payload.stopping_point == "code_changes"):
             raise StoopwatchError("unsupported", "Hunch stops at investigation or a proposed fix; code changes and publication are unavailable")
         if payload.insert_index is not None:
             raise StoopwatchError("unsupported", "Hunch does not support editing previous conversation blocks")
@@ -206,11 +238,16 @@ class NativeSeer:
         native = {"feature_id": "autofix", "step": payload.step, "run_uuid": str(request.ref),
                   "stopping_point": payload.stopping_point or payload.step,
                   "hook": payload.on_completion_hook.model_dump(mode="json")}
+        stage = STEPS[payload.step]
+        if stage == "handoff" and payload.user_context and payload.user_context.strip():
+            # Native “add context & retry” must use the feedback, rather than
+            # merely downloading the same document again.
+            stage = "refine"
         accepted = await service.store.submit(StageRequest(request_id=payload.hunch_request_id or request.ref,
-            scope=scope, capability="hunch", stage=STEPS[payload.step], run_id=payload.existing_run_id,
+            scope=scope, capability="hunch", stage=stage, run_id=payload.existing_run_id,
             expected_revision=payload.hunch_expected_revision, instruction=payload.user_context), principal, native=native)
         service.activity.emit("command_queued", **scope.model_dump(), run_id=accepted.run_id,
-            command_id=str(accepted.command_id), capability="hunch", stage=STEPS[payload.step])
+            command_id=str(accepted.command_id), capability="hunch", stage=stage)
         return {"run_id": accepted.run_id}
 
     async def _read(self, request, principal):

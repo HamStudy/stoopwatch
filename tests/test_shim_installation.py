@@ -141,6 +141,7 @@ def test_configuration_preserves_existing_extensions_and_key_rotation(monkeypatc
     assert values["SCM_RPC_SHARED_SECRET"] == ["previous-scm-key", "fixture-scm"]
     assert values["SCM_GIT_GRANT_PUBLIC_KEYS"] == ["previous-public-key", "fixture public key"]
     assert values["SENTRY_FEATURES"]["organizations:existing-feature"]
+    assert values["SENTRY_FEATURES"]["organizations:seer-public-rpc"]
     assert values["INSTALLED_APPS"][0] == "existing_app"
     engine = values["TEMPLATES"][0]
     assert engine["DIRS"] == ["/native/templates"]
@@ -150,6 +151,8 @@ def test_configuration_preserves_existing_extensions_and_key_rotation(monkeypatc
     if enabled:
         assert engine["NAME"] == "django"
         assert values["SENTRY_FEATURES"]["organizations:autofix-page"]
+        assert values["SENTRY_FEATURES"]["organizations:seer-automations"]
+        assert values["SENTRY_FEATURES"]["organizations:seer-scheduled-automations"] is False
 
 
 def test_stock_sentry_template_renders_extension_with_native_csp_nonce(stock_source, monkeypatch, tmp_path):

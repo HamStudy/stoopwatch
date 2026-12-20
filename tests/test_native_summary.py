@@ -79,6 +79,25 @@ def test_requested_event_is_not_falsely_bound_to_issue_report():
     assert not value["stoopwatch"]["ready"]
 
 
+def test_specific_inspected_event_is_summarized_but_newer_event_is_never_relabelled():
+    host.backend["autofix"]["blocks"][0]["artifacts"][0]["data"]["event_id"] = "a" * 32
+    for requested in (None, "a" * 32, "A" * 32):
+        body = {"event_id": requested} if requested else {}
+        value = Client().post(API, body, content_type="application/json").json()
+        assert value["eventId"] == "a" * 32
+        assert value["stoopwatch"]["ready"]
+        assert value["stoopwatch"]["scope"] == "event"
+    value = Client().post(API, {"event_id": "b" * 32}, content_type="application/json").json()
+    assert value["eventId"] == "" and value["headline"] == ""
+    assert value["stoopwatch"]["reason"] == "event_not_available"
+
+
+@pytest.mark.parametrize("identity", [12, "invalid", {"id": "a" * 32}])
+def test_malformed_saved_event_identity_is_not_accepted(identity):
+    host.backend["autofix"]["blocks"][0]["artifacts"][0]["data"]["event_id"] = identity
+    assert Client().post(API, {}, content_type="application/json").status_code == 502
+
+
 @pytest.mark.parametrize("access", ["access", "ai", "read"])
 def test_revoked_access_and_ai_optout_are_enforced(access):
     setattr(host, access, False)

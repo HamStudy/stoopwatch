@@ -88,13 +88,13 @@ def state_fixture(stage, stopping_point=None):
            "revision": 4, "status": "completed", "owner_user_id": 73, "current_stage": stage,
            "completed_stage": stage, "updated_at": "2026-12-19T00:00:00Z", "commands": [],
            "artifacts": {"investigate": {"report": report, "brief": {"content": "Brief"}}}}
-    if stage == "refine":
+    if stage in {"refine", "handoff"}:
         run["artifacts"][stage] = run["artifacts"]["investigate"]
     principal = Principal(actor=Actor(type="user", id=73), organization_id=41, project_id=59)
     return project_state({**run, "native_stopping_point": stopping_point}, principal, can_write=True)
 
 
-@pytest.mark.parametrize("stage,stopping_point", [("investigate", None), ("refine", None), ("investigate", "solution")])
+@pytest.mark.parametrize("stage,stopping_point", [("investigate", None), ("refine", None), ("investigate", "solution"), ("handoff", "code_changes")])
 def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monkeypatch, stage, stopping_point):
     path = Path(SOURCE) / "src/sentry/seer/agent/client_models.py"
     spec = importlib.util.spec_from_file_location("stoopwatch_native_state_oracle", path)
@@ -118,7 +118,8 @@ def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monk
     forbidden.assert_not_called()
 
 
-def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(native, monkeypatch):
+@pytest.mark.parametrize("handoff_step", ["code_changes", "open_pr", "coding_agent_handoff"])
+def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(native, monkeypatch, handoff_step):
     from contextlib import nullcontext
 
     from stoopwatch_sentry.native_dispatch import command_body, dispatch
@@ -179,7 +180,7 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     install("sentry.seer.agent.on_completion_hook", extract_hook_definition=lambda *_a, **_k:
             HookModel(module_path=HOOK, call_on_failure=True))
     install("sentry.seer.autofix.feature.models", **{name: native[name] for name in
-            ("AutofixFeaturePayload", "RCAStepArgs", "SolutionStepArgs")})
+            ("AutofixFeaturePayload", "RCAStepArgs", "SolutionStepArgs", "CodeChangesStepArgs")})
     install("sentry.seer.autofix.steps", AutofixStep=native["AutofixStep"])
     install("sentry.seer.autofix.feature.dispatch", require_autofix_run_for_group=lambda *_a, **_k: mirror)
     install("sentry.seer.endpoints.utils", resolve_seer_run=lambda *_a, **_k: SimpleNamespace(seer_run_state_id=7))
@@ -223,6 +224,40 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     fetch.assert_called_with(7, group.organization, viewer_context={"organization_id": 41, "user_id": 73})
     assert len(mirrors) == 1
 
+    # Each stock API entry reaches the same read-only handoff transport. Native
+    # retry feedback survives camel-case normalization and contributes to the
+    # idempotency identity without ever enabling coding/publication tools.
+    state_data = state_fixture("handoff", "code_changes")
+    state.blocks = [SimpleNamespace(message=SimpleNamespace(**block["message"]),
+        artifacts=[SimpleNamespace(**item) for item in block["artifacts"]]) for block in state_data["blocks"]]
+    for feedback in ("", "  Check retries against the new evidence.  "):
+        body = {"step": handoff_step, "sentryRunId": str(run.uuid), "userContext": feedback, "referrer": "api.web"}
+        if handoff_step == "coding_agent_handoff":
+            body["integration_id"] = 123
+        if handoff_step == "open_pr":
+            body["repo_name"] = "team/project"
+        if handoff_step == "code_changes":
+            body["insert_index"] = next(index for index, block in enumerate(state_data["blocks"])
+                                         if block["message"]["metadata"]["step"] == "code_changes")
+        result, status = dispatch(request, group, command_body(body))
+        assert status == 202 and result["sentry_run_id"] == str(run.uuid)
+        wire = FeatureRequest.model_validate(wires[-1])
+        assert wire.payload.step == wire.payload.stopping_point == "code_changes"
+        assert wire.payload.user_context == feedback and wire.payload.insert_index is None
+        assert wire.payload.existing_run_id == 7 and wire.payload.hunch_expected_revision == 4
+        assert not any(wires[-1]["agent_run_options"].values())
+        if handoff_step == "coding_agent_handoff":
+            assert result["successes"] == [] and result["failures"][0]["failure_type"] == "handoff_only"
+            assert "No coding agent was launched" in result["failures"][0]["error_message"]
+        identity = wire.payload.hunch_request_id
+        dispatch(request, group, command_body(body))
+        assert FeatureRequest.model_validate(wires[-1]).payload.hunch_request_id == identity
+        if not feedback:
+            no_feedback_identity = identity
+        else:
+            assert identity != no_feedback_identity
+    assert len(mirrors) == 1, "Continuations must not create another native mirror"
+
 
 
 @pytest.mark.parametrize("response_status", [200, 401, 403, 404, 503])
@@ -256,7 +291,7 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
         module = ModuleType(name)
         module.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
-    request, group = SimpleNamespace(user=object()), SimpleNamespace(id=71, project_id=59, organization=SimpleNamespace(id=41))
+    request, group = SimpleNamespace(user=object(), GET={}), SimpleNamespace(id=71, project_id=59, organization=SimpleNamespace(id=41))
     if response_status in {401, 403, 404, 503}:
         with pytest.raises(APIException) as caught:
             read(request, group)
@@ -270,6 +305,18 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
     assert calls == [({"run_id": 7, "organization_id": 41},
                       {"viewer_context": {"organization_id": 41, "user_id": 73}})]
     assert query.filter.call_args.kwargs == {"run__organization_id": 41, "source": "autofix", "group_id": 71, "project_id": 59}
+    request.GET = {"sentry_run_id": str(run.uuid)}
+    assert read(request, group)["autofix"]["sentry_run_id"] == str(run.uuid)
+    assert query.filter.call_args.kwargs["run__uuid"] == run.uuid
+    request.GET = {"sentry_run_id": "not-a-uuid"}
+    with pytest.raises(APIException) as invalid:
+        read(request, group)
+    assert invalid.value.status_code == 400
+    request.GET = {"sentry_run_id": str(uuid4())}
+    query.first.return_value = None
+    with pytest.raises(APIException) as missing:
+        read(request, group)
+    assert missing.value.status_code == 404  # Never silently show the latest run.
 
 
 def test_shim_keeps_stock_analysis_write_scopes_without_hosted_product_permission(native):

@@ -44,7 +44,7 @@ assert.equal(hashes.digest("hex"), "e2c354be9dc81b2c196e5614346633cd50d966630ba3
 const requests = [];
 const unexpected = [];
 const nativeCommands = [];
-let runStarted = false, refined = false, configured = true;
+let runStarted = false, refined = false, handedOff = false, configured = true;
 fixture.organization.features = ["autofix-page", "seer-added", "seer-primary-nav", "seer-automations", "scm-git-endpoint"];
 let origin;
 const settingsPath = "/stoopwatch/41/projects/4/settings/";
@@ -117,6 +117,7 @@ const server = createServer((request, response) => {
     if (route.endsWith("/stoopwatch/brief/")) {
       assert.equal(request.method, "POST");
       assert.equal(request.headers["x-csrftoken"], "fixture-csrf");
+      response.setHeader("Content-Disposition", 'attachment; filename="hunch.md"');
       return send(markdown, "text/markdown; charset=utf-8");
     }
     if (route.endsWith("/autofix/")) {
@@ -124,7 +125,7 @@ const server = createServer((request, response) => {
         let raw = "";
         request.on("data", part => raw += part);
         request.on("end", () => { const body = JSON.parse(raw); nativeCommands.push(body);
-          runStarted = true; refined = body.step === "solution";
+          runStarted = true; refined ||= body.step === "solution"; handedOff ||= body.step === "code_changes";
           send({run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55"}); });
         return;
       }
@@ -137,13 +138,17 @@ const server = createServer((request, response) => {
       if (refined) blocks.push({id: "plan", timestamp: "2026-12-19T12:00:00Z", loading: false,
         message: {role: "assistant", content: "Hunch proposed fix", metadata: {step: "solution"}},
         artifacts: [{key: "solution", reason: "Hunch proposed fix", data: {one_line_summary: "Proposed correction", steps: [{title: "Step 1", description: "Check the failure condition."}]}}]});
+      const handoffText = "## Hunch: ready for your coding agent\n\nHunch has not edited source, run tests, created a pull request, or launched a coding agent.\n\nOpen **Hunch tools**, then select **Download hunch.md**, and give it to your chosen coding agent.";
+      if (handedOff) blocks.push({id: "handoff", timestamp: "2026-12-19T12:00:00Z", loading: false,
+        message: {role: "assistant", content: handoffText, metadata: {step: "code_changes"}},
+        artifacts: [{key: "hunch_handoff", reason: "Hunch Markdown handoff; no source changes", data: {brief_available: true}}]});
       blocks.push({id: "status", timestamp: "2026-12-19T12:00:00Z", loading: false,
-        message: {role: "assistant", content: "Hunch brief is ready", metadata: {step: refined ? "solution" : "root_cause"}},
-        artifacts: [{key: "hunch", data: hunchArtifact}]});
+        message: {role: "assistant", content: handedOff ? handoffText : "Hunch brief is ready", metadata: {step: handedOff ? "code_changes" : refined ? "solution" : "root_cause"}},
+        artifacts: [{key: "hunch", data: {...hunchArtifact, current_stage: handedOff ? "handoff" : refined ? "refine" : "investigate", completed_stage: handedOff ? "handoff" : refined ? "refine" : "investigate"}}]});
       return send({autofix: {run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55",
         status: "completed", updated_at: "2026-12-19T12:00:00Z", owner_user_id: 7, repo_pr_states: {}, blocks}});
     }
-    if (route.endsWith("/autofix/setup/")) return send({integration: {ok: true}, billing: {hasAutofixQuota: true},
+    if (route.endsWith("/autofix/setup/")) return send({integration: {ok: configured}, billing: {hasAutofixQuota: true},
       setupAcknowledgement: {orgHasAcknowledged: true, userHasAcknowledged: true}, seerReposLinked: false,
       stoopwatch: {ready: configured, can_write: true, problems: [], settings_url: settingsPath}});
     if (route.endsWith("/seer/setup-check/")) return send({billing: {hasAutofixQuota: true, hasScannerQuota: false}, hasFreeAutofixAccess: true});
@@ -178,7 +183,7 @@ const server = createServer((request, response) => {
     return send(renderOwned("hunch.html", {
       API: "/api/0/organizations/fixture-org/issues/71/autofix/",
       EXTRAS: "/api/0/organizations/fixture-org/issues/71/stoopwatch/", CSRF: "fixture-csrf",
-      NONCE: "fixture-csp", USER_ID: 7, ISSUE: "FIXTURE-1 · Synthetic issue",
+      NONCE: "fixture-csp", USER_ID: 7, ISSUE: "FIXTURE-1 · Synthetic issue", SELECTED_RUN: url.searchParams.get("run") || "",
       ISSUE_URL: "/organizations/fixture-org/issues/71/",
     }), "text/html");
   }
@@ -213,11 +218,11 @@ try {
   await page.goto(`${origin}/organizations/fixture-org/issues/71/`);
   const launcher = page.getByRole("link", {name: "Open Hunch investigation"});
   await launcher.waitFor({state: "visible"});
-  assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
+  assert.equal(await page.locator('body > [data-stoopwatch-launcher]').count(), 1);
   assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), false);
   assert.equal(await page.evaluate(() => window.__initialData.sentryMode), "SELF_HOSTED");
   assert.equal(new URL(await launcher.getAttribute("href"), origin).href, `${origin}/stoopwatch/fixture-org/issues/71/`);
-  assert.equal(await page.getByRole("button", {name: "Resolve", exact: true}).count(), 1);
+  await page.getByRole("button", {name: "Resolve", exact: true}).waitFor();
   const nativeTab = page.getByRole("tab", {name: "Autofix", exact: true});
   await nativeTab.first().click();
   await page.getByRole("button", {name: "Start Analysis", exact: true}).click();
@@ -226,12 +231,15 @@ try {
   await page.getByRole("button", {name: "Yes, make a plan", exact: true}).click();
   await page.getByText("Proposed correction", {exact: true}).first().waitFor();
   assert.equal(nativeCommands.at(-1).step, "solution");
-  const popupEvent = page.waitForEvent("popup");
   await page.getByRole("button", {name: "Yes, write a code fix", exact: true}).click();
+  await page.getByRole("heading", {name: "Hunch: ready for your coding agent"}).waitFor();
+  assert.equal(nativeCommands.at(-1).step, "code_changes", "Native coding action uses the service contract, not a label interception.");
+  const popupEvent = page.waitForEvent("popup");
+  await launcher.click();
   const popup = await popupEvent;
   await popup.waitForLoadState();
-  assert.equal(popup.url(), `${origin}/stoopwatch/fixture-org/issues/71/?handoff=1`);
-  assert.equal(nativeCommands.length, 2, "The coding handoff must not submit a nonexistent code worker.");
+  assert.equal(popup.url(), `${origin}/stoopwatch/fixture-org/issues/71/`);
+  assert.equal(nativeCommands.length, 3);
   await popup.getByRole("heading", {name: "Latest findings"}).waitFor({state: "visible"});
   assert.match(await popup.title(), /^Hunch .* Stoopwatch$/);
   assert.equal(await popup.locator("#report").innerText().then(text => text.includes("Synthetic evidence and proposed fix.")), true);
@@ -254,16 +262,18 @@ try {
   }
   await popup.close();
   await page.getByText("Fixture health alert remains visible", {exact: true}).waitFor();
-  const hubEvent = page.waitForEvent("popup");
   await page.getByRole("link", {name: "Seer", exact: true}).first().click();
-  const hub = await hubEvent;
-  await hub.getByRole("heading", {name: "Recent investigations"}).waitFor();
-  await hub.getByRole("link", {name: "Hunch fixture investigation", exact: true}).waitFor();
-  assert.equal(new URL(hub.url()).pathname, "/stoopwatch/fixture-org/");
-  assert.equal(await hub.locator("[data-collection=projects] a").first().getAttribute("href"), "/stoopwatch/41/projects/4/settings/");
-  if (process.env.STOOPWATCH_BROWSER_OUTPUT) await hub.screenshot({path: path.join(process.env.STOOPWATCH_BROWSER_OUTPUT, "hunch-native-seer-hub.png"), fullPage: true});
-  await hub.close();
-  assert.equal(new URL(page.url()).pathname, "/organizations/fixture-org/issues/71/autofix/", "Popup must keep native tab open.");
+  await page.getByRole("heading", {name: "Recent investigations"}).waitFor();
+  const savedRun = page.getByRole("link", {name: "Hunch fixture investigation", exact: true});
+  await savedRun.waitFor();
+  assert.equal(new URL(page.url()).pathname, "/organizations/fixture-org/seer/automations/");
+  assert.equal(await savedRun.getAttribute("href"), "/stoopwatch/fixture-org/issues/71/?run=ef3ae76a-93e3-4f21-b12c-ec589c699d55");
+  assert.equal(await page.locator("[data-collection=projects] a").first().getAttribute("href"), "/stoopwatch/fixture-org/projects/4/settings/");
+  if (process.env.STOOPWATCH_BROWSER_OUTPUT) await page.screenshot({path: path.join(process.env.STOOPWATCH_BROWSER_OUTPUT, "hunch-native-seer-hub.png"), fullPage: true});
+  await savedRun.click();
+  await page.locator("#selected-run").waitFor();
+  await page.goto(`${origin}/organizations/fixture-org/issues/71/autofix/`);
+  await launcher.waitFor();
   // Click a real stock React Router breadcrumb, not a handcrafted history event.
   const issueList = page.getByRole("link", {name: "Issues", exact: true}).filter({hasNot: page.locator("svg")});
   await issueList.last().click();
@@ -276,35 +286,38 @@ try {
   await secondIssue.click();
   await launcher.waitFor({state: "visible"});
   await page.waitForFunction(() => document.querySelector("[data-stoopwatch-launcher]")?.shadowRoot
-    ?.querySelector("a")?.getAttribute("href") === "/stoopwatch/fixture-org/issues/72/");
-  assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
+    ?.querySelector("#tools")?.getAttribute("href") === "/stoopwatch/fixture-org/issues/72/");
+  assert.equal(await page.locator('body > [data-stoopwatch-launcher]').count(), 1);
   await page.goBack();
   await page.waitForFunction(() => !document.querySelector("[data-stoopwatch-launcher]"));
   await page.goBack();
   await launcher.waitFor({state: "visible"});
-  assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
+  assert.equal(await page.locator('body > [data-stoopwatch-launcher]').count(), 1);
   assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), false);
   assert.equal(await page.evaluate(() => window.__initialData.sentryMode), "SELF_HOSTED");
   const screenshots = process.env.STOOPWATCH_BROWSER_OUTPUT;
   if (screenshots) {
     mkdirSync(screenshots, {recursive: true});
+    await page.getByRole("button", {name: "Resolve", exact: true}).waitFor();
+    await page.getByRole("heading", {name: "Hunch: ready for your coding agent"}).waitFor();
     await page.screenshot({path: path.join(screenshots, "stock-sentry-hunch.png"), fullPage: true});
   }
   const diagnostics = await context.newPage();
   await diagnostics.goto(`${origin}/organizations/fixture-org/issues/71/?stoopwatchDiagnostics=1&stoopwatchDiagnostics=0`);
-  await diagnostics.getByText(/Self-hosted Sentry diagnostics. Select Unminify Code/).waitFor();
+  await diagnostics.getByRole("link", {name: "Self-hosted diagnostics", exact: true}).waitFor();
   assert.equal(await diagnostics.evaluate(() => window.__initialData.isSelfHosted), true);
   assert.equal(await diagnostics.getByRole("tab", {name: "Autofix", exact: true}).count(), 0);
   await diagnostics.close();
   configured = false; runStarted = false;
   const unconfigured = await context.newPage();
   await unconfigured.goto(`${origin}/organizations/fixture-org/issues/72/autofix/`);
-  await unconfigured.getByRole("link", {name: "Open Hunch settings", exact: true}).waitFor();
+  await unconfigured.getByRole("button", {name: "Resolve", exact: true}).waitFor();
+  await unconfigured.getByText("Configure Hunch for this project before starting analysis.").waitFor();
   const configureEvent = unconfigured.waitForEvent("popup");
-  await unconfigured.getByRole("button", {name: "Start Analysis", exact: true}).click();
+  await unconfigured.getByRole("link", {name: "Project settings", exact: true}).click();
   const configurePopup = await configureEvent;
   await configurePopup.getByRole("heading", {name: "Give Hunch the right model."}).waitFor();
-  assert.equal(nativeCommands.length, 2, "An unconfigured native start must lead to setup, not dispatch a failing run.");
+  assert.equal(nativeCommands.length, 3, "Configuration opens from the script extension without starting a run.");
   await configurePopup.close(); await unconfigured.close();
   assert.deepEqual(unexpected, [], "A stock or shim asset was missing.");
   assert.deepEqual(errors, [], "The stock browser page reported errors.");

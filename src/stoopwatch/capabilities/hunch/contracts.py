@@ -1,4 +1,4 @@
-"""The two user-directed operations supported by Hunch."""
+"""User-directed investigation operations and deterministic handoff preparation."""
 
 from enum import StrEnum
 
@@ -6,3 +6,4 @@ from enum import StrEnum
 class Stage(StrEnum):
     INVESTIGATE = "investigate"
     REFINE = "refine"
+    HANDOFF = "handoff"

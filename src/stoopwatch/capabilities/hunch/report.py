@@ -12,7 +12,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 class Evidence(StrictModel):
     id: str = Field(pattern=r"^E[1-9][0-9]*$")
-    source: Text = Field(description="An observed read_source source_id, skill:<namespace>/<name>/<path> from an official skill read, or mcp:<tool name>.")
+    source: Text = Field(description="An observed read_source or Sentry evidence source_id, skill:<namespace>/<name>/<path> from an official skill read, or mcp:<tool name>.")
     observation: Text = Field(description="Relevant public finding from this source; omit secrets and personal data.")
 
 
@@ -73,6 +73,7 @@ def render_markdown(report: InvestigationReport, context: dict) -> str:
         "No source changes, tests, branches, or merge requests were made by Hunch.", "",
         f"- Status: {_literal(report.status)}",
         f"- Sentry issue: {_literal(context.get('issue_url') or 'Unavailable; use the issue IDs below')}",
+        f"- Inspected Sentry event: {_literal(context.get('event_id') or 'Not inspected')}",
         f"- Organization / project / issue IDs: {context['organization_id']} / {context['project_id']} / {context['group_id']}",
         f"- Run / command: {context['run_id']} / {_literal(context['command_id'])}",
         f"- Evidence collected at: {_literal(context['collected_at'])}", "",
@@ -107,6 +108,9 @@ def render_markdown(report: InvestigationReport, context: dict) -> str:
         if source.get("kind") == "mcp":
             lines.extend(["Read-only MCP tool response " + _literal(source.get("outcome", "received")) +
                           "; the external system may have changed since collection.", ""])
+        if source.get("kind") == "sentry":
+            lines.extend(["Read-only Sentry evidence collected at " + _literal(source["collected_at"]) +
+                          "; available telemetry may change after collection.", ""])
         if source.get("sha256"):
             lines.extend([f"Source SHA-256: `{source['sha256']}`", ""])
     if not report.evidence:

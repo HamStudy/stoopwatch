@@ -38,8 +38,10 @@ def command_body(value):
     serializer = HunchCommandSerializer(data=object_body(value))
     serializer.is_valid(raise_exception=True)
     result = dict(serializer.validated_data)
-    if result["step"] not in {"root_cause", "solution"} or result.get("stopping_point") not in {None, "root_cause", "solution"}:
-        raise ParseError("Hunch supports investigation and proposed fixes; code changes and pull requests are unavailable")
+    if result["step"] not in {"root_cause", "solution", "code_changes", "open_pr", "coding_agent_handoff"}:
+        raise ParseError("Hunch supports investigation, proposed fixes and a Markdown handoff")
+    if result.get("stopping_point") not in {None, "root_cause", "solution"}:
+        raise ParseError("Hunch stops at investigation or a proposed fix; automatic coding is unavailable")
     if "run_id" in result:
         result["run_id"] = integer(result["run_id"], "run_id")
     for name in ("sentry_run_id", "hunch_request_id"):
@@ -99,17 +101,27 @@ def request_identity(run, operation):
 
 def feature_payload(group, command, run_id=None):
     from sentry.seer.agent.on_completion_hook import extract_hook_definition
-    from sentry.seer.autofix.feature.models import AutofixFeaturePayload, RCAStepArgs, SolutionStepArgs
+    from sentry.seer.autofix.feature.models import (
+        AutofixFeaturePayload,
+        CodeChangesStepArgs,
+        RCAStepArgs,
+        SolutionStepArgs,
+    )
     from sentry.seer.autofix.on_completion_hook import AutofixOnCompletionHook
     from sentry.seer.autofix.steps import AutofixStep
 
-    step = AutofixStep(command["step"])
+    # Native code/PR/agent actions all prepare the portable handoff. They never
+    # invoke a coding agent or manufacture a patch/PR. The result says this in
+    # the stock code-changes card, irrespective of which UI launched the action.
+    step = AutofixStep("code_changes" if command["step"] in {"open_pr", "coding_agent_handoff"} else command["step"])
+    args = {AutofixStep.ROOT_CAUSE: RCAStepArgs, AutofixStep.SOLUTION: SolutionStepArgs,
+            AutofixStep.CODE_CHANGES: CodeChangesStepArgs}[step]
     payload = AutofixFeaturePayload(
         group_id=group.id, project_id=group.project_id,
         short_id=group.qualified_short_id or str(group.id),
         title=group.title or "Unknown error", culprit=group.culprit or "unknown",
         on_completion_hook=extract_hook_definition(AutofixOnCompletionHook, call_on_failure=True),
-        step=step, step_args=RCAStepArgs() if step == AutofixStep.ROOT_CAUSE else SolutionStepArgs(),
+        step=step, step_args=args(),
         existing_run_id=run_id, user_context=command.get("user_context"),
         stopping_point=command.get("stopping_point", step.value),
     ).dict()
@@ -173,7 +185,13 @@ def dispatch(request, group, command):
         if response.status >= 400:
             return response.json(), response.status
         run.update(last_triggered_at=now())
-    return {"run_id": run.seer_run_state_id, "sentry_run_id": str(run.uuid), "feature_id": "autofix"}, 202
+    result = {"run_id": run.seer_run_state_id, "sentry_run_id": str(run.uuid), "feature_id": "autofix"}
+    if command["step"] == "coding_agent_handoff":
+        # This response is also consumed by the command palette. Its stock
+        # handoff UI can display a provider explanation without a JS override.
+        result.update(successes=[], failures=[{"repo_name": "Hunch", "failure_type": "handoff_only",
+            "error_message": "Hunch prepares hunch.md for your external agent. No coding agent was launched. Open Hunch tools, then select Download hunch.md."}])
+    return result, 202
 
 
 def mirror_state(mirror, *, failed=False):
@@ -218,9 +236,18 @@ def read(request, group):
     from sentry.auth.principal import acting_user_id
     from sentry.seer.models.run import SeerAgentRun, SeerRunMirrorStatus
 
-    mirror = (SeerAgentRun.objects.filter(run__organization_id=group.organization.id,
-        source="autofix", group_id=group.id, project_id=group.project_id).select_related("run").order_by("-run__last_triggered_at").first())
+    filters = {"run__organization_id": group.organization.id, "source": "autofix",
+               "group_id": group.id, "project_id": group.project_id}
+    selected = request.GET.get("sentry_run_id")
+    if selected is not None:
+        try:
+            filters["run__uuid"] = UUID(selected)
+        except (ValueError, TypeError, AttributeError):
+            raise ParseError("sentry_run_id must be a run UUID") from None
+    mirror = (SeerAgentRun.objects.filter(**filters).select_related("run").order_by("-run__last_triggered_at").first())
     if mirror is None:
+        if selected is not None:
+            raise NotFound("The selected investigation does not belong to this issue")
         return {"autofix": None}
     failed = mirror.run.mirror_status == SeerRunMirrorStatus.FAILED
     if failed or mirror.run.seer_run_state_id is None:

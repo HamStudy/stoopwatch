@@ -1,7 +1,7 @@
 import {renderMarkdown} from "./markdown.js";
 import {HunchApi, HunchError, PendingAction, isActive, needsPolling, runIdentity} from "./hunch-model.js";
 
-/** A standalone view of the native run, launched from the ordinary issue action bar. */
+/** A standalone view of the native run, launched from the owned Hunch tools panel. */
 export class HunchPage {
   constructor(root, win = window, api = new HunchApi(root.dataset)) {
     this.root = root; this.doc = root.ownerDocument; this.win = win; this.api = api;
@@ -9,12 +9,14 @@ export class HunchPage {
     this.pending = new PendingAction(() => win.crypto.randomUUID());
     this.error = ""; this.loadError = ""; this.timer = null; this.popup = null;
     this.refreshing = null; this.stopped = false; this.awaitingRun = null; this.uncertainStart = null;
+    this.selectedRun = root.dataset.selectedRun || "";
     this.lastReport = undefined; this.currentUser = Number(root.dataset.userId);
   }
   el(id) { return this.doc.getElementById(id); }
   text(id, text) { this.el(id).textContent = text; }
   notice(id, message) { const node = this.el(id); node.textContent = message || ""; node.hidden = !message; }
   bind() {
+    this.el("selected-run").hidden = !this.selectedRun;
     for (const action of ["start", "refine", "retry", "cancel", "download"]) this.el(action).addEventListener("click", () => void this.perform(action));
     this.el("refresh").addEventListener("click", () => void this.refresh());
     this.el("settings").addEventListener("click", () => this.settings());
@@ -43,7 +45,7 @@ export class HunchPage {
     if (this.refreshing) return this.refreshing;
     this.clearPoll();
     this.refreshing = (async () => {
-      const [setup, state] = await Promise.allSettled([this.api.setup(), this.api.state()]);
+      const [setup, state] = await Promise.allSettled([this.api.setup(), this.api.state({latest: !!this.uncertainStart})]);
       if (this.stopped) return;
       const failures = [];
       if (setup.status === "fulfilled") this.setup = setup.value;
@@ -52,6 +54,7 @@ export class HunchPage {
         this.state = state.value;
         if (this.awaitingRun !== null && [this.state?.run_id, this.state?.sentry_run_id].includes(this.awaitingRun)) this.awaitingRun = null;
         if (this.uncertainStart && this.state && runIdentity(this.state) !== this.uncertainStart.previousRun) {
+          this.selectRun(this.state.sentry_run_id);
           this.uncertainStart = null; this.error = "";
         } else if (this.uncertainStart) this.uncertainStart.checked = true;
       } else {
@@ -67,7 +70,7 @@ export class HunchPage {
     const state = this.state, active = isActive(state) || this.awaitingRun !== null;
     const writable = this.setup?.can_write === true;
     const ready = writable && this.setup?.ready === true && this.loaded;
-    const labels = {queued: "Investigation queued", running: state?.current_stage === "refine" ? "Refining the brief and proposed fix…" : "Investigating the issue…", completed: "Investigation complete", failed: "Investigation failed", cancelled: "Investigation cancelled"};
+    const labels = {queued: "Investigation queued", running: state?.current_stage === "handoff" ? "Preparing the Markdown handoff…" : state?.current_stage === "refine" ? "Refining the brief and proposed fix…" : "Investigating the issue…", completed: "Investigation complete", failed: "Investigation failed", cancelled: "Investigation cancelled"};
     let status;
     if (this.awaitingRun !== null) status = "Waiting for the accepted investigation to appear…";
     else if (state?.mirror_failed) status = state.message || "Investigation could not be started";
@@ -152,11 +155,24 @@ export class HunchPage {
     section("Proposed verification commands — not executed", report.verification_commands, {list: true, code: true, details: true});
     section("Acceptance criteria", report.acceptance_criteria, {list: true, details: true});
   }
+  selectRun(identifier) {
+    this.selectedRun = typeof identifier === "string" ? identifier : "";
+    this.api.selectedRun = this.selectedRun;
+    const target = new URL(this.win.location.href);
+    if (this.selectedRun) target.searchParams.set("run", this.selectedRun); else target.searchParams.delete("run");
+    this.win.history.replaceState(null, "", target.href);
+    this.el("selected-run").hidden = true;
+  }
   async perform(action) {
     if (this.busy || this.el(action).disabled || this.el(action).hidden) return;
     if (action === "start" && this.uncertainStart && !this.win.confirm("The previous start request has not appeared yet and could still be accepted. Start another investigation?")) return;
     this.busy = true; this.error = ""; this.render();
+    let startBaseline = runIdentity(this.state);
     try {
+      // Historical state is not the issue's admission baseline. Read the latest
+      // before starting so a lost response cannot mistake an already newer run
+      // for this request or keep polling the historical selection forever.
+      if (action === "start" && this.selectedRun) startBaseline = runIdentity(await this.api.state({latest: true}));
       if (action === "download") {
         const content = await this.api.brief(this.state.run_id);
         const url = this.win.URL.createObjectURL(new Blob([content], {type: "text/markdown;charset=utf-8"}));
@@ -170,7 +186,10 @@ export class HunchPage {
           const accepted = await this.api.start(body);
           const acceptedId = accepted?.sentry_run_id || accepted?.run_id;
           if (typeof acceptedId !== "string" && !Number.isSafeInteger(acceptedId)) throw new HunchError("The start response was unreadable. Refresh to check whether the investigation started.", 0, true);
-          if (action === "start") { this.awaitingRun = acceptedId; this.uncertainStart = null; }
+          if (action === "start") {
+            this.awaitingRun = acceptedId; this.uncertainStart = null;
+            this.selectRun(acceptedId);
+          }
           this.el("instruction").value = "";
         }
         this.pending.accepted();
@@ -178,7 +197,7 @@ export class HunchPage {
       }
     } catch (error) {
       this.error = error.message;
-      if (action === "start" && error.uncertain) this.uncertainStart = {previousRun: runIdentity(this.state), checked: false};
+      if (action === "start" && error.uncertain) this.uncertainStart = {previousRun: startBaseline, checked: false};
       if ([401, 403, 409].includes(error.status) || error.uncertain) await this.refresh();
     } finally { this.busy = false; this.render(); this.poll(); }
   }

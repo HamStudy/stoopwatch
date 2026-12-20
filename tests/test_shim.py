@@ -63,7 +63,11 @@ class GroupBoundary(APIView):
     def dispatch(self, request, *args, **kwargs):
         org = kwargs.pop("organization_id_or_slug")
         issue = kwargs.pop("issue_id")
-        self.matches = org == "4512603652161536" and issue == "12"
+        slug = getattr(getattr(host.group, "organization", None), "slug", None)
+        self.matches = org in {"4512603652161536", slug} and issue == "12"
+        customer_domain = request.META.get("HTTP_X_CUSTOMER_DOMAIN")
+        if customer_domain:
+            self.matches = self.matches and org == customer_domain
         kwargs["group"] = host.group
         return super().dispatch(request, *args, **kwargs)
 
@@ -531,3 +535,23 @@ def test_native_repository_route_returns_only_inspected_read_only_context():
     assert repo["stoopwatch"] == {"checked_out_branch": "release", "commit": "a" * 40, "access": "read_only"}
     host.read = False
     assert client.get(path).status_code == 403
+
+
+def test_saved_tools_validate_native_uuid_and_customer_domain_links():
+    import re
+
+    host.group.organization = SimpleNamespace(slug="fixture-org")
+    run = "c4f417fe-7a90-44d1-a36f-cd15342b0ab1"
+    client = Client()
+    url = "/stoopwatch/fixture-org/issues/12/"
+    page = client.get(url + "?run=" + run, HTTP_X_CUSTOMER_DOMAIN="fixture-org")
+    assert page.status_code == 200
+    html = page.content.decode()
+    assert f'data-selected-run="{run}"' in html
+    api = re.search(r'data-api="([^"]+)"', html)[1]
+    assert api == "/api/0/organizations/fixture-org/issues/12/autofix/"
+    response = client.get(api + "setup/", HTTP_X_CUSTOMER_DOMAIN="fixture-org")
+    assert response.status_code == 200
+    assert response.json()["stoopwatch"]["settings_url"].startswith("/stoopwatch/fixture-org/")
+    assert client.get(url + "?run=invalid", HTTP_X_CUSTOMER_DOMAIN="fixture-org").status_code == 400
+    assert client.get(url.replace("fixture-org", "4512603652161536"), HTTP_X_CUSTOMER_DOMAIN="fixture-org").status_code == 404

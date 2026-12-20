@@ -215,7 +215,8 @@ def test_source_pages_keep_utf8_character_offsets_and_complete_byte_hash(tmp_pat
                     "content": complete[offset:end], "offset": offset, "total": len(complete),
                     "next_offset": end if end < len(complete) else None,
                     "sha256": hashlib.sha256(raw).hexdigest()}
-    assert sources["unicode.txt"] == {"kind": "source", "sha256": page["sha256"]}
+    assert sources["unicode.txt"] == {"kind": "source", "sha256": page["sha256"],
+                                     "observed": bool(page["content"]), "workspace_path": "unicode.txt"}
 
 
 @pytest.mark.parametrize("suffix", [b"", b"x", b"xy"])
@@ -679,3 +680,43 @@ async def test_normalized_skill_alias_uses_canonical_tool_and_citation_name(tmp_
     result = await AgentRunner().run(job)
     assert result.report.evidence[0].source == source_id
     assert result.provenance["sources"][source_id]["sha256"] == hashlib.sha256(installed).hexdigest()
+
+
+async def test_live_sentry_evidence_flows_over_private_ipc_and_is_citable(tmp_path, endpoint):
+    from test_evidence import Bridge
+    from test_sentry_bridge import PRINCIPAL, SCOPE
+
+    from stoopwatch.evidence import SentryEvidence
+
+    url, replies, requests = endpoint
+    reader = SentryEvidence(Bridge({"project_id": SCOPE.project_id, "owners": []}), SCOPE, PRINCIPAL, {})
+    expected = await reader.read("get_issue_ownership", {})
+    replies.extend([
+        (200, response(text=None, calls=[call("get_sentry_issue_ownership", {})])),
+        (200, finish(source=expected["source_id"])),
+    ])
+    job = replace(request(tmp_path, url), sentry_evidence=True)
+    result = await AgentRunner().run(job, on_evidence=reader.read)
+    assert result.report.evidence[0].source == expected["source_id"]
+    assert result.provenance["sources"][expected["source_id"]]["kind"] == "sentry"
+    names = {tool["function"]["name"] for tool in requests[0]["tools"]}
+    assert names == {"read_source", "list_source", "submit_brief", "get_sentry_issue_ownership",
+                     "get_sentry_issue_commit_context", "get_sentry_trace", "get_sentry_trace_logs"}
+    content = json.loads(requests[1]["messages"][-1]["content"])
+    assert content["data"] == expected["data"]
+
+
+async def test_live_sentry_evidence_refusal_returns_to_the_model_and_is_not_citable(tmp_path, endpoint):
+    url, replies, requests = endpoint
+    replies.extend([
+        (200, response(text=None, calls=[call("get_sentry_trace", {})])),
+        (200, finish()),
+    ])
+
+    async def unavailable(operation, arguments):
+        raise StoopwatchError("not_found", "Sentry has no accessible trace for this request")
+
+    result = await AgentRunner().run(replace(request(tmp_path, url), sentry_evidence=True), on_evidence=unavailable)
+    assert result.usage["model_calls"] == 2
+    assert result.provenance["sources"] == {}
+    assert "no accessible trace" in requests[1]["messages"][-1]["content"]

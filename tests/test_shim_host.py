@@ -133,24 +133,24 @@ def test_issue_bridge_converts_native_pydantic_response_before_json_render(monke
     module(monkeypatch, "sentry.seer.agent.tools", get_issue_details=lambda **kwargs: SimpleNamespace(
         dict=lambda: {"issue": {"id": "12"}, "issue_url": "https://untrusted.test/", "organization_slug": "wrong"}))
     module(monkeypatch, "sentry.seer.autofix.utils", read_preference_from_sentry_db=lambda project: None)
-    group = SimpleNamespace(id=12, project=SimpleNamespace(organization_id=11),
+    group = SimpleNamespace(id=12, project_id=4, project=SimpleNamespace(organization_id=11, slug="actual-project"),
                             organization=SimpleNamespace(slug="actual-org"),
                             get_absolute_url=lambda: "https://actual-org.sentry.test/prefix/issues/12/")
     assert SentryHost.__new__(SentryHost).evidence(group, "issue") == {
         "issue": {"id": "12"}, "issue_url": "https://actual-org.sentry.test/prefix/issues/12/",
-        "organization_slug": "actual-org", "details_available": True}
+        "organization_slug": "actual-org", "project_id": 4, "project_slug": "actual-project", "details_available": True}
 
 
 def test_issue_permalink_survives_missing_native_details(monkeypatch):
     module(monkeypatch, "sentry.api.serializers", EventSerializer=object, serialize=lambda *args, **kwargs: None)
     module(monkeypatch, "sentry.seer.agent.tools", get_issue_details=lambda **kwargs: None)
     module(monkeypatch, "sentry.seer.autofix.utils", read_preference_from_sentry_db=lambda project: None)
-    group = SimpleNamespace(id=12, project=SimpleNamespace(organization_id=11),
+    group = SimpleNamespace(id=12, project_id=4, project=SimpleNamespace(organization_id=11, slug="actual-project"),
                             organization=SimpleNamespace(slug="actual-org"),
                             get_absolute_url=lambda: "https://sentry.test/organizations/actual-org/issues/12/")
     assert SentryHost.__new__(SentryHost).evidence(group, "issue") == {
         "issue_url": "https://sentry.test/organizations/actual-org/issues/12/",
-        "organization_slug": "actual-org", "details_available": False}
+        "organization_slug": "actual-org", "project_id": 4, "project_slug": "actual-project", "details_available": False}
 
 
 def test_probe_proxy_uses_explicit_budget_while_regular_requests_keep_deployment_timeout(monkeypatch):
@@ -186,7 +186,7 @@ def test_native_read_reports_unacknowledged_mirror_instead_of_losing_run(monkeyp
     module(monkeypatch, "sentry.seer.agent.client_utils", fetch_run_status=fetch)
     module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
            SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
-    result = read(SimpleNamespace(user=object()), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
+    result = read(SimpleNamespace(user=object(), GET={}), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
     assert result["autofix"]["sentry_run_id"] == str(run.uuid)
     assert result["autofix"]["run_id"] == state_id
     assert result["autofix"]["status"] == ("error" if failed else "processing")
@@ -210,7 +210,7 @@ def test_native_read_includes_native_callers_without_a_service_discriminator(mon
     module(monkeypatch, "sentry.seer.agent.client_utils", fetch_run_status=fetch)
     module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
            SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
-    result = read(SimpleNamespace(user=object()), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
+    result = read(SimpleNamespace(user=object(), GET={}), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
     assert result["autofix"]["stoopwatch"]["mirror_pending"]
     assert query.filter.call_args.kwargs == {"run__organization_id": 11, "source": "autofix", "group_id": 12, "project_id": 4}
     fetch.assert_not_called()

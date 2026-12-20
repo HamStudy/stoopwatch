@@ -12,6 +12,7 @@ from django.urls import re_path
 from rest_framework.exceptions import APIException, NotFound, ParseError, PermissionDenied
 from rest_framework.response import Response
 
+from .browser_urls import organization_segment
 from .permissions import InvestigationWriteVisibility
 from .security import browser_value, integer, object_body, scope_for, verify_body_signature
 
@@ -58,13 +59,19 @@ def build_urlpatterns(host):
         def get(self, request, group):
             host.authorize(request, group)
             organization_id = group.project.organization_id
-            organization_slug = getattr(getattr(group, "organization", None), "slug", None) or organization_id
-            prefix = f"/api/0/organizations/{organization_id}/issues/{group.id}/"
+            organization_slug = organization_segment(getattr(group, "organization", None), organization_id)
+            prefix = f"/api/0/organizations/{organization_slug}/issues/{group.id}/"
+            selected_run = request.query_params.get("run", "")
+            if selected_run:
+                try:
+                    selected_run = str(UUID(selected_run))
+                except (ValueError, TypeError, AttributeError):
+                    raise ParseError("run must be a native investigation UUID") from None
             return render_page(request, "hunch.html", {
                 "@@API@@": prefix + "autofix/", "@@EXTRAS@@": prefix + "stoopwatch/",
                 "@@ISSUE_URL@@": f"/organizations/{organization_slug}/issues/{group.id}/",
                 "@@ISSUE@@": getattr(group, "qualified_short_id", None) or group.title or str(group.id),
-                "@@USER_ID@@": request.user.id,
+                "@@USER_ID@@": request.user.id, "@@SELECTED_RUN@@": selected_run,
             })
 
     class Brief(Base):
@@ -190,8 +197,7 @@ def build_urlpatterns(host):
     def asset(request, name):
         if name not in {"settings.js", "settings-model.js", "settings.css", "hunch.js", "hunch-model.js",
                         "hunch.css", "launcher.js", "launcher-module.js", "launcher.css", "theme.js", "theme.css",
-                        "markdown.js", "vendor-marked.js", "vendor-dompurify.js", "hub.js", "hub.css",
-                        "native-enhancements.js"}:
+                        "markdown.js", "vendor-marked.js", "vendor-dompurify.js", "hub.js", "hub.css"}:
             raise Http404()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
