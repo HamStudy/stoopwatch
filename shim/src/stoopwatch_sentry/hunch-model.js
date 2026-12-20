@@ -51,7 +51,9 @@ export class HunchApi {
     let response;
     try {
       response = await this.fetcher.call(globalThis, url, {method, credentials: "same-origin", signal,
-        headers: {Accept: markdown ? "text/markdown" : "application/json", ...(mutation ? {"X-CSRFToken": this.csrf} : {}),
+        // The export handler returns Markdown, while DRF negotiates JSON for
+        // authorization and error responses before that handler runs.
+        headers: {Accept: markdown ? "text/markdown, application/json" : "application/json", ...(mutation ? {"X-CSRFToken": this.csrf} : {}),
           ...(body === undefined ? {} : {"Content-Type": "application/json"})},
         ...(body === undefined ? {} : {body: JSON.stringify(body)})});
     } catch (error) {

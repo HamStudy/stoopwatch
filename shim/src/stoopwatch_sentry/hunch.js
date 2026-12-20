@@ -3,7 +3,7 @@ import {HunchApi, HunchError, PendingAction, isActive, needsPolling, runIdentity
 
 export async function copyMarkdown(win, loadMarkdown) {
   const clipboard = win.navigator?.clipboard;
-  const failure = () => new HunchError("The browser could not copy the report. Allow clipboard access on this HTTPS site, or use Download hunch.md.");
+  const failure = () => new HunchError("The browser could not copy the report. Allow clipboard access on this HTTPS site, or use Download report.");
   if (typeof clipboard?.write === "function" && typeof win.ClipboardItem === "function") {
     // Start the clipboard operation in the click event. Its promised data comes
     // only from the authorized export; this preserves activation in Safari.

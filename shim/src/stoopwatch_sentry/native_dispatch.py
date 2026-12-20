@@ -194,7 +194,7 @@ def dispatch(request, group, command):
         # This response is also consumed by the command palette. Its stock
         # handoff UI can display a provider explanation without a JS override.
         result.update(successes=[], failures=[{"repo_name": "Hunch", "failure_type": "handoff_only",
-            "error_message": "Hunch prepares hunch.md for your external agent. No coding agent was launched. Open Hunch tools, then select Download hunch.md."}])
+            "error_message": "Hunch prepares hunch.md for your external agent. No coding agent was launched. Open Hunch tools, then select Download report."}])
     return result, 202
 
 

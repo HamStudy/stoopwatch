@@ -72,7 +72,7 @@ test("transport uses native endpoint, browser session and native CSRF; markdown 
   await api.start({step: "root_cause"}); assert.equal(await api.brief(19), "# Brief");
   assert.equal(calls[0].url, "/native/?mode=explorer"); assert.equal(calls[0].options.credentials, "same-origin");
   assert.equal(calls[0].options.headers["X-CSRFToken"], "csrf"); assert.deepEqual(JSON.parse(calls[1].options.body), {run_id: 19});
-  assert.equal(calls[1].options.headers.Accept, "text/markdown");
+  assert.equal(calls[1].options.headers.Accept, "text/markdown, application/json");
 });
 
 test("transport distinguishes conflicts, permissions and uncertain admission without leaking response HTML", async () => {
@@ -396,7 +396,7 @@ test("clipboard denial preserves download and never reports a successful copy", 
   const {page, node, win} = pageFixture({brief:async()=>"# Authorized report"});
   win.navigator={clipboard:{writeText:async()=>{throw new Error("Permission denied");}}};
   page.render(); await page.perform("copy");
-  assert.match(node("error").textContent, /Allow clipboard access.*Download hunch.md/);
+  assert.match(node("error").textContent, /Allow clipboard access.*Download report/);
   assert.equal(node("copy-status").hidden, true); assert.equal(page.copyMessage, "");
   assert.equal(node("download").disabled, false); assert.equal(page.busy, false);
 });
@@ -430,7 +430,21 @@ test("copy is available for a prior completed brief during refinement, but not m
 
 test("unsupported clipboard directs the user to download without fetching or false success", async () => {
   let fetched=false;
-  await assert.rejects(copyMarkdown({},async()=>{fetched=true;return "# Report";}),/Download hunch.md/);
+  await assert.rejects(copyMarkdown({},async()=>{fetched=true;return "# Report";}),/Download report/);
   assert.equal(fetched,false);
   assert.match(asset("hunch.html"), /Latest findings<\/h2>.*id="copy"[^>]*>Copy Markdown<\/button>/);
+  assert.match(asset("hunch.html"), /id="download"[^>]*>Download report<\/button>/);
+});
+
+test("a rejected report export shows an error without attempting a file download", async () => {
+  let downloads = 0;
+  const {page, node, win} = pageFixture({brief: async () => {throw new HunchError("The report export is unavailable.", 406);}});
+  win.URL = {createObjectURL() {downloads++; throw new Error("An unsuccessful export must not create a download");}};
+  page.render();
+  await page.perform("download");
+  assert.equal(downloads, 0);
+  assert.equal(node("error").textContent, "The report export is unavailable.");
+  assert.equal(node("error").hidden, false);
+  assert.equal(node("download").disabled, false);
+  assert.equal(page.busy, false);
 });

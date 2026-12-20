@@ -181,7 +181,7 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Release and popup behavior
 
-Use matching **0.6.0a2** backend and shim wheels with stock Sentry **26.11.0**
+Use matching **0.6.0a3** backend and shim wheels with stock Sentry **26.11.0**
 and the supplemental configuration. No Sentry source patch or frontend rebuild
 is required. Store schema 3 and model-configuration schema 2 are required; existing
 schema-3 stores can be reused. Older schemas are rejected without migration and
@@ -215,9 +215,10 @@ Permission failures and service outages remain errors, not permission to start
 another run.
 
 **Copy Markdown** beside **Latest findings** copies the complete authorized
-`hunch.md` export, including evidence and verification details. Download returns
-the same Markdown. Both can use the previous completed brief during refinement
-and recheck current access. If the browser denies clipboard access, use Download.
+`hunch.md` export, including evidence and verification details. **Download report**
+saves the same Markdown as `hunch.md`. Both can use the previous completed brief
+during refinement and recheck current access. If the browser denies clipboard
+access, use **Download report**.
 
 For source-map setup, open **Self-hosted diagnostics** in the Hunch panel before
 using Sentry's **Unminify Code** action. The AI-enabled document's scoped browser

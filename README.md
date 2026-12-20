@@ -69,7 +69,7 @@ deleting Sentry's run records.
 
 ## Deployment requirements
 
-Release **0.6.0a2** targets stock **Sentry 26.11.0** and matching backend/shim wheels.
+Release **0.6.0a3** targets stock **Sentry 26.11.0** and matching backend/shim wheels.
 
 | Requirement | Notes |
 | --- | --- |
@@ -147,7 +147,7 @@ error reporting with pod environment variables:
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.6.0a2
+STOOPWATCH_RELEASE=stoopwatch@0.6.0a3
 ```
 
 Callbacks retry independently of model execution; permanent failures need operator

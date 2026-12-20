@@ -1,6 +1,6 @@
 # Sentry integration for Hunch
 
-The **0.6.0a2** shim works with the matching backend and **stock Sentry 26.11.0**.
+The **0.6.0a3** shim works with the matching backend and **stock Sentry 26.11.0**.
 Install its separate wheel and supplemental configuration; no Sentry source,
 compiled assets, templates or imported runtime functions are modified. Follow the
 [installation guide](../../../deploy/sentry/README.md). Stoopwatch is independent
@@ -77,7 +77,7 @@ the explicit tool-calling diagnostic requires billing consent.
 
 Browser requests use Sentry's existing session. Browser mutations and the tools
 page's brief download POST require its CSRF token. The native code card explains
-how to open **Hunch tools → Download hunch.md**; stock Sentry Markdown does not
+how to open **Hunch tools → Download report**; stock Sentry Markdown does not
 render links to extension-owned routes. Scope comes from authorized Sentry
 objects, not caller-supplied permission flags. AI opt-outs and current issue,
 project and repository access are enforced. Only the run initiator with current

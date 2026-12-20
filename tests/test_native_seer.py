@@ -120,7 +120,7 @@ def test_native_handoff_contains_exact_brief_and_no_claimed_code_or_pr():
     assert state["blocks"][0]["artifacts"][0]["key"] == "hunch_handoff"
     assert "has not edited source" in state["blocks"][-1]["message"]["content"]
     assert "**Hunch tools**" in state["blocks"][-1]["message"]["content"]
-    assert "**Download hunch.md**" in state["blocks"][-1]["message"]["content"]
+    assert "**Download report**" in state["blocks"][-1]["message"]["content"]
 
 
 async def test_handoff_reuses_authorized_brief_without_model_or_scratch(store, tmp_path):

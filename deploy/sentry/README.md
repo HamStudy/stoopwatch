@@ -1,6 +1,6 @@
 # Install Stoopwatch alongside stock Sentry
 
-Use matching **0.6.0a2** backend and shim wheels with **Sentry 26.11.0**. No Sentry
+Use matching **0.6.0a3** backend and shim wheels with **Sentry 26.11.0**. No Sentry
 source edits, compiled-asset replacement, frontend build or runtime monkey-patch
 is part of this installation.
 

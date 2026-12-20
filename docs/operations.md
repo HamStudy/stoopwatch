@@ -55,7 +55,7 @@ historical run shows that exact run as unavailable, never a replacement report.
 No Sentry database rows are rewritten by retention, and manual deletion is not
 required to investigate again.
 
-Schema-3 databases can be reused by matching 0.6.0a2 backend/shim packages. If an
+Schema-3 databases can be reused by matching 0.6.0a3 backend/shim packages. If an
 older schema requires replacement, stop all backend replicas before replacing
 the database or schema; active workers cannot operate against dropped tables.
 Existing Sentry mirrors can remain. Fresh stores use a randomized JavaScript-safe
@@ -127,7 +127,7 @@ console-only. Argument errors print usage.
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.6.0a2
+STOOPWATCH_RELEASE=stoopwatch@0.6.0a3
 ```
 
 The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also

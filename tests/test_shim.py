@@ -233,7 +233,9 @@ def browser():
 
 
 def post(client, csrf, action, **data):
-    return client.post(API + action + "/", json.dumps(data), content_type="application/json", HTTP_X_CSRFTOKEN=csrf)
+    accept = "text/markdown, application/json" if action == "brief" else "application/json"
+    return client.post(API + action + "/", json.dumps(data), content_type="application/json",
+                       HTTP_X_CSRFTOKEN=csrf, HTTP_ACCEPT=accept)
 
 
 
@@ -355,6 +357,23 @@ def test_brief_errors_stay_json_and_invalid_artifacts_fail_safely(monkeypatch):
     assert response.status_code == 500
     assert response.json()["error"] == "operation_failed"
     assert b"private" not in response.content
+
+
+@pytest.mark.parametrize("accept,status", [("text/markdown", 406), ("text/markdown, application/json", 200)])
+def test_export_negotiation_runs_before_the_markdown_handler(accept, status):
+    client, csrf = browser()
+    host.calls.clear()
+    content = "# Complete report\n\n## Evidence\n\nExact UTF-8: café.\n"
+    host.backend = {"content": content}
+    response = client.post(API + "brief/", '{"run_id":19}', content_type="application/json",
+                           HTTP_X_CSRFTOKEN=csrf, HTTP_ACCEPT=accept)
+    assert response.status_code == status
+    if status == 200:
+        assert response.content.decode() == content
+        assert response["Content-Type"] == "text/markdown; charset=utf-8"
+    else:
+        assert response.json()["detail"] == "Could not satisfy the request Accept header."
+        assert not host.calls
 
 
 

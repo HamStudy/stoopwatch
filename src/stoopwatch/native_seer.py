@@ -182,7 +182,7 @@ def handoff_message():
     return ("## Hunch: ready for your coding agent\n\n"
             "Hunch collected the evidence and proposed a fix. It has not edited source, run tests, "
             "created a pull request, or launched a coding agent.\n\n"
-            "Open **Hunch tools**, then select **Download hunch.md**, and give the document to "
+            "Open **Hunch tools**, then select **Download report**, and give the document to "
             "your chosen coding agent. It contains the findings, proposed changes and verification plan. "
             "Use Hunch tools to refine the investigation.")
 

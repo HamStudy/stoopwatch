@@ -49,6 +49,7 @@ let runStarted = false, currentStage = "investigate", processing = false, config
 fixture.organization.features = ["autofix-page", "seer-added", "seer-primary-nav", "seer-automations", "scm-git-endpoint"];
 let origin;
 const settingsPath = "/stoopwatch/41/projects/4/settings/";
+const csrf = "a".repeat(32);
 const markdown = "# Hunch browser fixture\n\nSynthetic evidence and proposed fix.\n\n## Evidence\n\nRepository and submodule pins omitted from the visible summary.\n\n## Verification\n\n- Check the failure condition.\n";
 const projectedStates = JSON.parse(execFileSync(process.env.STOOPWATCH_TEST_PYTHON || "python3", ["tests/native_browser_payloads.py"],
   {cwd: root, env: {...process.env, PYTHONPATH: "src:shim/src"}, encoding: "utf8"}));
@@ -77,13 +78,14 @@ function issue(id = "71") {
     title: id === "71" ? "Fixture error" : "Second fixture error", project: fixture.project,
     permalink: `${origin}/organizations/fixture-org/issues/${id}/`};
 }
-const server = createServer((request, response) => {
+const server = createServer(async (request, response) => {
   try {
   const url = new URL(request.url, origin);
   const route = url.pathname;
   const send = (body, type = "application/json", status = 200) => {
     response.writeHead(status, {"Content-Type": type, "Cache-Control": "no-store",
-      ...(type === "text/html" ? {"Content-Security-Policy": "script-src 'nonce-fixture-csp' 'strict-dynamic'; worker-src 'self'; object-src 'none'; base-uri 'self'"} : {})});
+      ...(type === "text/html" ? {"Content-Security-Policy": "script-src 'nonce-fixture-csp' 'strict-dynamic'; worker-src 'self'; object-src 'none'; base-uri 'self'",
+        "Set-Cookie": `csrftoken=${csrf}; Path=/; SameSite=Lax`} : {})});
     response.end(type === "application/json" ? JSON.stringify(body) : body);
   };
   const serve = (directory, relative) => {
@@ -117,9 +119,17 @@ const server = createServer((request, response) => {
     if (route.endsWith("/details/")) return send({});
     if (route.endsWith("/stoopwatch/brief/")) {
       assert.equal(request.method, "POST");
-      assert.equal(request.headers["x-csrftoken"], "fixture-csrf");
-      response.setHeader("Content-Disposition", 'attachment; filename="hunch.md"');
-      return send(markdown, "text/markdown; charset=utf-8");
+      assert.equal(request.headers["x-csrftoken"], csrf);
+      let body = "";
+      for await (const part of request) body += part;
+      // Dispatch through the actual shim view, including DRF negotiation and
+      // Django CSRF. A direct Markdown fixture hid a real 406 regression.
+      const exported = JSON.parse(execFileSync(process.env.STOOPWATCH_TEST_PYTHON || "python3", ["tests/brief_browser_response.py"],
+        {cwd: root, env: {...process.env, PYTHONPATH: "src:shim/src"}, encoding: "utf8",
+          input: JSON.stringify({method: request.method, headers: request.headers, body, report: markdown})}));
+      assert.equal(exported.exports, exported.status === 200 ? 1 : 0);
+      response.writeHead(exported.status, exported.headers);
+      return response.end(exported.body);
     }
     if (route.endsWith("/autofix/")) {
       if (request.method === "POST") {
@@ -157,19 +167,19 @@ const server = createServer((request, response) => {
   if (route === "/stoopwatch/fixture-org/" || route === "/organizations/fixture-org/seer/automations/") return send(renderOwned("hub.html", {
     ORGANIZATION: "fixture-org", ORGANIZATION_ID: "41", RUNS: "/api/0/organizations/41/seer/runs/",
     ISSUES: "/api/0/organizations/41/issues/", PROJECTS: "/api/0/organizations/41/projects/",
-    CSRF: "fixture-csrf", NONCE: "fixture-csp",
+    CSRF: csrf, NONCE: "fixture-csp",
   }), "text/html");
   if (route === settingsPath) return send(renderOwned("settings.html", {
     API: "/api/fixture/settings/project/", PROFILES: "/api/fixture/settings/profiles/",
     SETUP: "/api/fixture/settings/setup/", CATALOG: "/api/fixture/settings/catalog/",
     VALIDATE: "/api/fixture/settings/validate/", TEST: "/api/fixture/settings/test/",
     REPOSITORIES: "/api/fixture/settings/repositories/", AVAILABLE_REPOSITORIES: "/api/fixture/settings/available/",
-    PROJECT: "Fixture Project", ORGANIZATION: "Fixture Organization", CSRF: "fixture-csrf", NONCE: "fixture-csp",
+    PROJECT: "Fixture Project", ORGANIZATION: "Fixture Organization", CSRF: csrf, NONCE: "fixture-csp",
   }), "text/html");
   if (/^\/stoopwatch\/fixture-org\/issues\/[0-9]+\/$/.test(route)) {
     return send(renderOwned("hunch.html", {
       API: "/api/0/organizations/fixture-org/issues/71/autofix/",
-      EXTRAS: "/api/0/organizations/fixture-org/issues/71/stoopwatch/", CSRF: "fixture-csrf",
+      EXTRAS: "/api/0/organizations/fixture-org/issues/71/stoopwatch/", CSRF: csrf,
       NONCE: "fixture-csp", USER_ID: 7, ISSUE: "FIXTURE-1 · Synthetic issue", SELECTED_RUN: url.searchParams.get("run") || "",
       ISSUE_URL: "/organizations/fixture-org/issues/71/",
     }), "text/html");
@@ -259,7 +269,7 @@ try {
   await settings.getByRole("button", {name: "Done — return to issue"}).click();
   await settingsClosed;
   const downloadEvent = popup.waitForEvent("download");
-  await popup.getByRole("button", {name: "Download hunch.md"}).click();
+  await popup.getByRole("button", {name: "Download report"}).click();
   const download = await downloadEvent;
   assert.equal(download.suggestedFilename(), "hunch.md");
   assert.equal(readFileSync(await download.path(), "utf8"), markdown);

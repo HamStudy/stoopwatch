@@ -59,8 +59,8 @@
     }
   ],
   "native_integration": {
-    "backend_version": "0.6.0a2",
-    "shim_version": "0.6.0a2",
+    "backend_version": "0.6.0a3",
+    "shim_version": "0.6.0a3",
     "store_schema_version": 3,
     "configuration_schema_version": 2,
     "sentry_core_modifications": false,
