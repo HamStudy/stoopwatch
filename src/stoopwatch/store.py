@@ -364,7 +364,9 @@ class Store:
         async with self.pool.connection() as connection:
             run = await self._run(connection, job.scope, job.run_id, lock=True)
             command = await self._owned(connection, job)
-            artifacts = {**run["artifacts"], job.stage: result}
+            invalidated = self.definitions[job.capability].invalidates.get(job.stage, set())
+            artifacts = {stage: value for stage, value in run["artifacts"].items() if stage not in invalidated}
+            artifacts[job.stage] = result
             saved_checkpoint = checkpoint if checkpoint is not None else command["checkpoint"]
             if saved_checkpoint is not None:
                 saved_checkpoint = await self._validate_checkpoint(connection, job, saved_checkpoint)
@@ -440,6 +442,7 @@ class Store:
                     "completed_stage": run["completed_stage"], "owner_user_id": run["owner_user_id"],
                     "artifacts": run["artifacts"], "updated_at": run["updated_at"].isoformat(),
                     "native_delivery_pending": await self.native.pending(connection, run_id),
+                    "native_stopping_point": await self.native.stopping_point(connection, run_id),
                     "native_delivery_error": await self.native.delivery_error(connection, run_id), "commands": [
                         {"id": str(row["id"]), "stage": row["stage"], "status": row["status"], "revision": row["revision"],
                          "accepted_revision": row["accepted_revision"], "updated_at": row["updated_at"].isoformat(),

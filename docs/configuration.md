@@ -1,6 +1,6 @@
 # Configure Hunch from Sentry
 
-Open **Hunch settings** from the native Hunch panel on Sentry's issue page, or visit
+Open **Hunch tools → Settings** from Sentry's issue page, or visit
 `/stoopwatch/<organization-id-or-slug>/projects/<project-id-or-slug>/settings/`
 on your Sentry host. The shim supplies this page using your existing Sentry
 session. Both the shim and backend recheck current Sentry permissions for requests.
@@ -173,7 +173,7 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Release and popup behavior
 
-Use matching **0.4.0a1** backend and shim wheels with stock Sentry **26.11.0**
+Use matching **0.5.0a1** backend and shim wheels with stock Sentry **26.11.0**
 and the supplemental configuration. No Sentry source patch or frontend rebuild
 is required. Database/configuration schema 2 remains the current contract; older
 schema 1 is rejected without migration. There is no legacy credential envelope or
@@ -185,5 +185,5 @@ save notifies only its opener; no credential values are included. The Hunch
 popup rechecks readiness after saves and when the popup closes. If popups are
 blocked, the popup offers a normal settings link. Unsaved changes are protected
 when closing, reloading or switching profiles. The standalone settings URL above
-also works. Investigation is launched from the normal issue toolbar; no separate
-bookmark is required.
+also works. Investigation runs in the native issue Autofix tab. The main Seer navigation
+opens the Hunch hub; no separate bookmark is required.

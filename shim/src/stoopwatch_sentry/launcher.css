@@ -1,3 +1,7 @@
 :host{display:inline-flex;align-items:center;margin-inline-start:8px;font:600 13px/1.3 system-ui,sans-serif}
 a{display:inline-flex;align-items:center;justify-content:center;min-height:30px;box-sizing:border-box;padding:5px 12px;border:1px solid #927cff;border-radius:6px;background:#6c4df4;color:#fff;text-decoration:none;white-space:nowrap}
 a:hover{background:#7a5cf5}a:focus-visible{outline:3px solid #b5a4ff;outline-offset:3px}
+:host([data-stoopwatch-notice]){display:block;margin:0;padding:10px 16px;border-bottom:1px solid #8b80aa55;font:400 12px/1.5 system-ui,sans-serif}
+#health p{margin:8px 0 0;padding:8px 12px;border-inline-start:3px solid #b88b25;background:#b88b2510}
+#health p[role=alert]{border-color:#e35d6a;background:#e35d6a12}
+#health a{display:inline;color:inherit;background:none;border:0;padding:0;text-decoration:underline;font:inherit}

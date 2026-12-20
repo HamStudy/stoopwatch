@@ -196,24 +196,21 @@ def test_native_read_reports_unacknowledged_mirror_instead_of_losing_run(monkeyp
     fetch.assert_not_called()
 
 
-def test_native_read_ignores_other_services_mirrors_before_requesting_backend(monkeypatch):
+def test_native_read_includes_native_callers_without_a_service_discriminator(monkeypatch):
     from unittest.mock import Mock
 
     from stoopwatch_sentry.native_dispatch import read
 
-    unrelated = SimpleNamespace(run=SimpleNamespace(referrer="issue_details", seer_run_state_id=19))
+    run = SimpleNamespace(referrer="api.web", seer_run_state_id=None, uuid="fixture", mirror_status="pending", user_id=7)
     query = Mock()
-    def filtered(**fields):
-        matches = fields.get("run__referrer") in (None, unrelated.run.referrer)
-        query.first.return_value = unrelated if matches else None
-        return query
-    query.filter.side_effect = filtered
-    query.select_related.return_value = query.order_by.return_value = query
-    fetch = Mock(side_effect=AssertionError("Other service runs must not be read as Hunch runs"))
+    query.filter.return_value = query.select_related.return_value = query.order_by.return_value = query
+    query.first.return_value = SimpleNamespace(run=run)
+    fetch = Mock(side_effect=AssertionError("Pending native outbox has no state to fetch"))
     module(monkeypatch, "sentry.auth.principal", acting_user_id=lambda _: 7)
     module(monkeypatch, "sentry.seer.agent.client_utils", fetch_run_status=fetch)
     module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
            SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
     result = read(SimpleNamespace(user=object()), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
-    assert result == {"autofix": None}
+    assert result["autofix"]["stoopwatch"]["mirror_pending"]
+    assert query.filter.call_args.kwargs == {"run__organization_id": 11, "source": "autofix", "group_id": 12, "project_id": 4}
     fetch.assert_not_called()

@@ -23,7 +23,7 @@ The implementation uses observable Sentry interfaces, not private Seer code.
 
 ```mermaid
 flowchart LR
-  U[Sentry issue toolbar / Hunch popup] --> D[Installed Stoopwatch shim]
+  U[Native Sentry Autofix tab / Seer navigation] --> D[Installed Stoopwatch shim]
   D --> B[Stoopwatch API and workers]
   B <--> P[PostgreSQL]
   B --> H[Hunch / PydanticAI agent loop]
@@ -34,29 +34,41 @@ flowchart LR
   M --> E[External implementation agent]
 ```
 
-Hunch is launched from the **normal Sentry issue toolbar**. Sentry's existing
-`INJECTED_SCRIPT_ASSETS` setting loads the shim-owned launcher, which opens a
-same-origin Hunch popup with a normal-link fallback. It supports investigation,
-refinement, cancellation, visible failures and **Download hunch.md**. Findings
-are presented as a diagnosis and proposed fix for an external agent, never as
-completed edits, tests or a published change.
+Use Sentry's **native Autofix tab** inside an issue to start an investigation,
+read the root cause and request a plan. The **native Seer main-navigation entry**
+opens Hunch's organization hub: recent investigations, issue search and project
+configuration. The **Hunch tools** action offers refinement, cancellation,
+settings and **Download hunch.md**. Native code-fix buttons open this handoff;
+Hunch never reports edits, tests or a published change it did not perform.
 
-**Hunch settings** opens provider/model selection, credentials, per-project/stage
-choices, repository associations, instructions and MCP selections. Saving
-refreshes readiness. See [configuration](docs/configuration.md).
+**Hunch settings** offers provider/model selection, credentials, per-project/stage
+choices, repository associations, instructions and MCP selections. See
+[configuration](docs/configuration.md).
 
-**No Sentry source patch, compiled-asset replacement or frontend rebuild is
-required.** Install the separate Django shim wheel and supplemental configuration
-alongside stock Sentry, and run the separate Stoopwatch backend. The shim owns
-Autofix URL handlers that call Sentry's unchanged Seer queue, run records, signed
-transport and completion callbacks. SCM uses the existing integration services.
-It does not replace imported Sentry functions or impersonate Sentry SaaS.
+**No Sentry source patch, compiled-asset replacement, frontend rebuild or runtime
+monkey-patch is required.** Install the separate Django shim wheel and supplemental
+configuration alongside stock Sentry, and run the separate Stoopwatch backend.
+Its URL handlers reuse Sentry's Seer queue, run records, signed transport,
+completion callbacks and existing SCM integrations.
 
-The launcher uses a stock extension hook; the popup is **Stoopwatch's own UI**,
-not a replacement build of Sentry's React Seer panel. Sentry has no general
-extension registry for that panel. The integration targets the pinned Sentry
-version, and the toolbar anchor and internal Seer contracts need verification
-when upgrading. See the [exact integration boundaries](shim/src/stoopwatch_sentry/README.md).
+The configured Django template backend and client-config view adapt one browser
+capability: `isSelfHosted=false` on authenticated native issue/Seer documents.
+This is necessary because stock Sentry hides the Autofix tab independently of
+feature flags. **Server mode remains SELF_HOSTED**; `sentryMode`, `isOnPremise`,
+authentication and permissions remain native. Navigation across this scope loads
+a fresh document. The script-extension hook adds Hunch attribution/tools, preserves
+self-hosted health alerts and opens source-map diagnostics in an ordinary
+self-hosted document. Mandatory native superuser setup/consent prompts take
+precedence. The UI adapter targets self-hosted `/organizations/<org>/...` routes;
+customer-domain shorthand retains native behavior. No Sentry-owned file or
+imported function is replaced.
+
+The main Seer link is native; its Hunch hub and configuration/report popups are
+Stoopwatch-owned UI. Sentry's native labels can still say Seer. This independent
+assistant does not implement Seer's scheduled workflows, arbitrary global chat,
+code review, anomaly detection or code publication. Those features are not
+advertised as working. See the [integration reference](shim/src/stoopwatch_sentry/README.md)
+and [source audit](docs/seer-integration-audit.md) for the precise boundary.
 
 ## Deployment requirements
 
@@ -314,7 +326,7 @@ monitoring entries in the configuration JSON are required:
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.4.0a1
+STOOPWATCH_RELEASE=stoopwatch@0.5.0a1
 ```
 
 The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also
@@ -352,7 +364,7 @@ See [acceptance evidence](ACCEPTANCE.md), [architecture](IMPLEMENTATION.md) and
 [agent runtime](AGENT_RUNTIME.md). Local PostgreSQL/Git/HTTP/Django fixtures and
 live model tests do not establish installed-Sentry or Kubernetes acceptance.
 
-Release **0.4.0a1** requires matching backend/shim wheels and stock Sentry
+Release **0.5.0a1** requires matching backend/shim wheels and stock Sentry
 **26.11.0**. Database/configuration **schema version 2** remains the current
 contract; schema 1 is rejected without changing or deleting its data. There are
 no legacy HTTP or credential aliases. Do not mix application versions across

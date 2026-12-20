@@ -24,7 +24,6 @@ class SentryHost:
         from sentry.api.bases.organization import OrganizationEndpoint, OrganizationPermission
         from sentry.api.bases.project import ProjectEndpoint, ProjectSettingPermission
         from sentry.issues.endpoints.bases.group import GroupEndpoint, GroupPermission
-        from sentry.seer.endpoints.organization_seer_setup_check import OrganizationSeerSetupCheckEndpoint
         from sentry.seer.endpoints.project_seer_repos import ProjectSeerRepoEndpoint, ProjectSeerReposEndpoint
 
         self.group_endpoint = GroupEndpoint
@@ -38,7 +37,6 @@ class SentryHost:
         self.organization_endpoint = OrganizationEndpoint
         self.organization_permission = OrganizationPermission
         self.session_authentication = SessionNoAuthTokenAuthentication
-        self.organization_seer_setup_endpoint = OrganizationSeerSetupCheckEndpoint
 
     def authorize_project(self, request, project):
         self._authorize_actor(request, project.organization, project.organization_id, project.id)
@@ -122,8 +120,14 @@ class SentryHost:
         return read(request, group)
 
     def native_setup_details(self, request, group):
-        from sentry.seer.endpoints.group_autofix_setup_check import GroupAutofixSetupCheck
-        return GroupAutofixSetupCheck().get(request, group).data
+        from sentry.seer.autofix.utils import has_project_connected_repos
+
+        return {"seerReposLinked": has_project_connected_repos(group.organization, group.project)}
+
+    def native_organization_setup_details(self, organization):
+        from sentry.seer.endpoints.organization_seer_onboarding_check import has_supported_scm_integration
+
+        return {"hasSupportedScmIntegration": has_supported_scm_integration(organization)}
 
     def proxy_native(self, action, payload):
         paths = {"setup": "/v1/automation/agent/setup", "brief": "/v1/automation/explorer/brief",

@@ -1,6 +1,6 @@
 # Install Stoopwatch alongside stock Sentry
 
-Use matching **0.4.0a1** backend and shim wheels with **Sentry 26.11.0**. No Sentry
+Use matching **0.5.0a1** backend and shim wheels with **Sentry 26.11.0**. No Sentry
 source edits, compiled-asset replacement, frontend build or runtime monkey-patch
 is part of this installation.
 
@@ -10,11 +10,10 @@ There are two deployment components:
 2. The small `stoopwatch-sentry-shim` package installed beside Sentry, with the
    supplemental configuration loaded by Sentry web and workers.
 
-The shim's launcher appears on the normal issue toolbar and opens the Hunch
-popup. Its URL handlers call Sentry's existing Seer queue, native run records,
-signed transport and completion callbacks. Source access uses Sentry's SCM
-services and existing integration credentials. The popup is Stoopwatch-owned UI;
-it does not replace or rebuild Sentry's React Seer panel.
+The native issue **Autofix** tab runs Hunch through Sentry's existing Seer queue,
+run records, signed transport and completion callbacks. The native main **Seer**
+link opens a branded Hunch hub. Hunch tools/configuration use owned pages and
+popups. Source access uses Sentry's SCM services and existing credentials.
 
 ## Build the shim wheel and custom image
 
@@ -73,9 +72,18 @@ The configuration:
   The shim registers its own handlers before including the unchanged Sentry
   URLconf. Compose an existing custom URLconf explicitly if you already have one.
 - Adds `/stoopwatch/assets/launcher.js` to the existing `INJECTED_SCRIPT_ASSETS`
-  list. Stock Sentry renders it with its normal CSP nonce. The launcher adds only
-  its own issue-toolbar element and opens its own popup; it does not replace
-  Sentry's JavaScript, browser methods or bootstrap identity.
+  list. Stock Sentry renders it with its normal CSP nonce. This extension adds
+  Hunch attribution/tools, routes configuration and code handoffs to owned pages,
+  preserves self-hosted health alerts, and scopes native diagnostics separately.
+- Configures `StoopwatchDjangoTemplates` while preserving the original engine's
+  alias, options, loaders and directories. It adapts browser `isSelfHosted` only
+  for authenticated native issue/Seer documents; `/api/client-config/` applies the
+  same rule. Server `SENTRY_MODE`, browser `sentryMode`/`isOnPremise` and all
+  permissions remain unchanged. Crossing the scope performs a full navigation.
+- Enables `autofix-page`, `seer-added`, `seer-primary-nav` and `seer-automations`.
+  The last flag exposes the native main Seer link; its destination is Hunch's hub,
+  and scheduled workflow APIs explicitly refuse unsupported operations. It does
+  not enable a scheduler or change organization `openMembership`.
 - Points `SEER_AUTOFIX_URL` at the backend and enables signed viewer propagation.
 - Adds callback/SCM verification keys while retaining existing rotation keys,
   enables the native SCM Git endpoint, and selects step-by-step investigation
@@ -96,8 +104,10 @@ loading this configuration need the wheel and required environment, including
 web, workers and migration pods sharing `sentry.conf.py`. Keep their existing
 commands and arguments and restart them after changing configuration. The shim
 serves its own assets; there are no replacement Sentry assets to publish to a CDN.
-Do not enable unrelated Seer Explorer, summaries or code-publication features
-against Hunch.
+Do not enable unrelated Seer product flags or point every `SEER_*_URL` at Hunch.
+The [source audit](../../docs/seer-integration-audit.md) lists supported contracts
+and separate products. Native issue summaries reuse completed Hunch reports;
+they do not launch a second summarizer.
 
 ## Configure the separate backend
 
@@ -124,10 +134,11 @@ credential adapters; use matching application versions across all replicas.
 
 ## Verify the integration
 
-Open an ordinary issue and use **Hunch** on its toolbar. Open settings, select a
-provider/model and credentials, link project repositories, then investigate,
-refine and download the brief. Direct navigation to the native Autofix page URL also serves
-the owned Hunch page. A blocked popup has a normal-link fallback.
+Open an ordinary issue and select its **Autofix** tab. Use **Hunch tools →
+Settings** to choose a provider/model and credentials, optionally link repositories,
+then start analysis, request a plan and download the handoff. Test the native main
+**Seer** link and its Hunch hub too. Direct Autofix URLs render unchanged native
+Sentry React content; only Hunch tools/settings/hub pages are owned by the shim.
 
 The [shim reference](../../shim/src/stoopwatch_sentry/README.md) names every owned
 route and native integration boundary. The [acceptance checklist](../../ACCEPTANCE.md)

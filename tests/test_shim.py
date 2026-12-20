@@ -112,15 +112,27 @@ class RepositoryItemBoundary(RepositoryListBoundary):
         return Response(status=204)
 
 
-class OrganizationSetupBoundary(APIView):
-    def get(self, request, organization):
-        return Response({"billing": {"hasAutofixQuota": True, "hasScannerQuota": True},
-                         "hasFreeAutofixAccess": False})
+class OrganizationBoundary(APIView):
+    authentication_classes = (SessionAuthentication,)
+
+    def dispatch(self, request, *args, **kwargs):
+        organization = kwargs.pop("organization_id_or_slug")
+        self.matches = organization == "4512603652161536"
+        kwargs["organization"] = SimpleNamespace(id=4512603652161536)
+        return super().dispatch(request, *args, **kwargs)
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if not self.matches:
+            raise NotFound()
+        if not host.access:
+            raise PermissionDenied("Organization access was revoked")
 
 
 class HostBoundary:
+    organization_endpoint = OrganizationBoundary
+    organization_permission = GroupPermissionBoundary
     group_endpoint = GroupBoundary
-    organization_seer_setup_endpoint = OrganizationSetupBoundary
     group_permission = GroupPermissionBoundary
     viewer_authentication = ViewerBoundary
     decorate = staticmethod(lambda cls: cls)
@@ -146,6 +158,10 @@ class HostBoundary:
             raise PermissionDenied("Policy refused")
         self.calls.append(("authorize",))
 
+    def authorize_organization_settings(self, request, organization, *, write=False):
+        if not self.ai or not self.access:
+            raise PermissionDenied("Organization access was revoked")
+
     def authorize_project(self, request, project):
         if not self.ai:
             raise PermissionDenied("AI features are disabled")
@@ -166,10 +182,10 @@ class HostBoundary:
         return self.backend, 202
 
     def native_setup_details(self, request, group):
-        return {"integration": {"ok": self.linked, "reason": None if self.linked else "integration_missing"},
-                "seerReposLinked": self.linked, "billing": {"hasAutofixQuota": True},
-                "setupAcknowledgement": {"orgHasAcknowledged": True, "userHasAcknowledged": True},
-                "autofixEnabled": False}
+        return {"seerReposLinked": self.linked}
+
+    def native_organization_setup_details(self, organization):
+        return {"hasSupportedScmIntegration": self.linked}
 
     def authorize_native_run(self, request, group, run_id, *, write=False):
         if not self.native_run_matches:
@@ -345,15 +361,17 @@ def test_native_setup_is_truthful_and_does_not_require_source_for_investigation(
     response = client.get(PAGE)
     assert response.status_code == 200
     data = response.json()
-    assert not data['integration']['ok'] and not data['seerReposLinked']
+    assert data['integration']['ok'] and not data['seerReposLinked']
+    assert data['stoopwatch']['repository_requirement'] == 'optional'
     assert data['stoopwatch']['ready']
     assert data['stoopwatch']['name'] == 'Hunch'
     assert data['stoopwatch']['settings_url'].endswith('/projects/4/settings/?popup=1')
     host.backend = {'ready': False, 'enabled': False, 'problems': [{'code': 'project_disabled', 'message': 'Enable Hunch for this project.'}]}
     data = client.get(PAGE).json()
-    assert not data['stoopwatch']['ready']
+    assert not data['stoopwatch']['ready'] and not data['integration']['ok']
     assert data['stoopwatch']['problems'][0]['code'] == 'project_disabled'
-    assert data['billing']['hasAutofixQuota']  # Native quota, not a readiness workaround.
+    assert data['billing']['hasAutofixQuota'] and not data['billing']['usesSentryCredits']
+    assert data['billing']['managedBy'] == 'stoopwatch' and not data['billing']['hasScannerQuota']
     for field in ('access', 'ai', 'read'):
         setattr(host, field, False)
         assert client.get(PAGE).status_code == 403
@@ -410,10 +428,10 @@ def test_bridge_callback_barrier_checks_native_mirror_scope_and_identity():
     assert client.post(API + 'bridge/', body, content_type='application/json', **headers).status_code == 400
 
 
-def test_native_issue_page_serves_hunch_and_current_csrf_without_core_ui():
+def test_owned_hunch_tools_page_serves_current_csrf_without_shadowing_native_ui():
     client, csrf = browser()
     host.group.organization = SimpleNamespace(slug="fixture-org")
-    page = "/organizations/4512603652161536/issues/12/autofix/"
+    page = "/stoopwatch/4512603652161536/issues/12/"
     response = client.get(page)
     assert response.status_code == 200
     html = response.content.decode()
@@ -441,7 +459,9 @@ def test_owned_html_uses_existing_csp_nonce_and_escapes_it(asset):
     assert b"@@NONCE@@" not in response.content
 
 
-def test_native_start_and_read_are_shim_owned_with_current_access_and_csrf():
+def test_native_start_and_read_are_shim_owned_with_current_access_and_csrf(monkeypatch):
+    # Serializer semantics are exercised against actual pinned source in its oracle.
+    monkeypatch.setattr("stoopwatch_sentry.native_views.command_body", lambda body: body)
     client, csrf = browser()
     endpoint = PAGE.removesuffix("setup/")
     host.backend = {"autofix": None}
@@ -458,33 +478,8 @@ def test_native_start_and_read_are_shim_owned_with_current_access_and_csrf():
     assert client.get(endpoint).status_code == 403
 
 
-@pytest.mark.parametrize("body", [
-    {"step": []}, {"step": "code_changes"}, {"step": "solution"}, {"step": "root_cause", "enable_coding": True},
-    {"run_id": 7}, {"run_id": 7, "hunch_request_id": "bad", "hunch_expected_revision": 2},
-    {"run_id": 7, "hunch_request_id": str(uuid4()), "hunch_expected_revision": True},
-    {"hunch_request_id": str(uuid4()), "hunch_expected_revision": 0},
-    {"run_id": 7, "sentry_run_id": str(uuid4())}, {"user_context": {"private": "value"}},
-])
-def test_native_commands_reject_unsupported_and_ambiguous_requests(body):
-    client, csrf = browser()
-    host.calls.clear()
-    response = client.post(PAGE.removesuffix("setup/"), json.dumps(body), content_type='application/json',
-                           HTTP_X_CSRFTOKEN=csrf)
-    assert response.status_code == 400
-    assert not any(call[0] == "native_dispatch" for call in host.calls)
 
-
-def test_native_refinement_preserves_command_identity_without_native_model_changes():
-    client, csrf = browser()
-    command = {"step": "solution", "run_id": "7", "user_context": "Review the tests",
-               "hunch_request_id": str(uuid4()), "hunch_expected_revision": 2}
-    response = client.post(PAGE.removesuffix("setup/"), json.dumps(command), content_type='application/json',
-                           HTTP_X_CSRFTOKEN=csrf)
-    assert response.status_code == 202
-    assert host.calls[-1] == ("native_dispatch", 12, {**command, "run_id": 7})
-
-
-def test_disabling_shim_returns_native_issue_page_route_to_sentry():
+def test_native_issue_page_route_always_belongs_to_sentry():
     from django.test import override_settings
     from django.urls import re_path, resolve
 
@@ -496,5 +491,43 @@ def test_disabling_shim_returns_native_issue_page_route_to_sentry():
         with override_settings(STOOPWATCH_ENABLED=enabled):
             patterns = (*build_urlpatterns(host), fallback)
             match = resolve(page, urlconf=patterns)
-            assert (match.func is native_page) is not enabled
+            assert match.func is native_page
             assert resolve(API + "bridge/", urlconf=patterns).url_name == "stoopwatch-bridge"
+
+
+def test_native_organization_setup_and_onboarding_are_read_only_and_truthful():
+    client, _ = browser()
+    host.linked = False
+    prefix = "/api/0/organizations/4512603652161536/seer/"
+    setup = client.get(prefix + "setup-check/")
+    assert setup.status_code == 200 and not setup.json()["billing"]["usesSentryCredits"]
+    assert not setup.json()["billing"]["hasScannerQuota"]
+    onboarding = client.get(prefix + "onboarding-check/")
+    assert onboarding.status_code == 200
+    assert not onboarding.json()["hasSupportedScmIntegration"]
+    assert onboarding.json()["stoopwatch"]["repository_requirement"] == "optional"
+    host.linked = True
+    assert client.get(prefix + "onboarding-check/").json()["hasSupportedScmIntegration"]
+    for flag in ("ai", "access"):
+        setattr(host, flag, False)
+        assert client.get(prefix + "setup-check/").status_code == 403
+        assert client.get(prefix + "onboarding-check/").status_code == 403
+        setattr(host, flag, True)
+
+
+def test_native_repository_route_returns_only_inspected_read_only_context():
+    client, _ = browser()
+    path = PAGE.replace("setup/", "repos/")
+    host.backend = {"autofix": None}
+    assert client.get(path).json() == {"repos": []}
+    host.backend = {"autofix": {"blocks": [{"artifacts": [{"key": "hunch", "data": {"repositories": [
+        {"repository_id": 90, "full_name": "group/subgroup/project", "external_id": "90", "provider": "gitlab",
+         "integration_id": 15, "branch": "release", "commit": "a" * 40}]}}]}]}}
+    response = client.get(path)
+    assert response.status_code == 200
+    [repo] = response.json()["repos"]
+    assert repo["repo_name"] == "group/subgroup/project" and repo["owner"] == "group/subgroup"
+    assert repo["has_read_access"] and not repo["has_write_access"]
+    assert repo["stoopwatch"] == {"checked_out_branch": "release", "commit": "a" * 40, "access": "read_only"}
+    host.read = False
+    assert client.get(path).status_code == 403

@@ -1,0 +1,18 @@
+[
+  {
+    "package": "marked",
+    "version": "18.0.2",
+    "source": "lib/marked.esm.js",
+    "asset": "vendor-marked.js",
+    "sha256": "eb33ec3c8a8d1ba68bca489520bfb8d7f46eb3306129b9c68659ee11885520ca",
+    "license": "marked-LICENSE.txt"
+  },
+  {
+    "package": "dompurify",
+    "version": "3.4.17",
+    "source": "dist/purify.es.mjs",
+    "asset": "vendor-dompurify.js",
+    "sha256": "60c5d5ccbb466de3de3ba863461a92bf134f8c156cef7992da43e0f659bc5cbd",
+    "license": "dompurify-LICENSE.txt"
+  }
+]

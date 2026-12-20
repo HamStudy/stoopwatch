@@ -123,6 +123,9 @@ def configured_settings(monkeypatch, tmp_path, *, enabled):
         "SCM_RPC_SHARED_SECRET": ["previous-scm-key"],
         "SCM_GIT_GRANT_PUBLIC_KEYS": ["previous-public-key"],
         "SENTRY_FEATURES": {"organizations:existing-feature": True},
+        "TEMPLATES": [{"BACKEND": "django.template.backends.django.DjangoTemplates",
+                       "DIRS": ["/native/templates"], "APP_DIRS": True,
+                       "OPTIONS": {"context_processors": ["native.processor"]}}],
     }
     config = ROOT / "deploy/sentry/stoopwatch.conf.py"
     exec(compile(config.read_text(), str(config), "exec"), values)
@@ -139,6 +142,14 @@ def test_configuration_preserves_existing_extensions_and_key_rotation(monkeypatc
     assert values["SCM_GIT_GRANT_PUBLIC_KEYS"] == ["previous-public-key", "fixture public key"]
     assert values["SENTRY_FEATURES"]["organizations:existing-feature"]
     assert values["INSTALLED_APPS"][0] == "existing_app"
+    engine = values["TEMPLATES"][0]
+    assert engine["DIRS"] == ["/native/templates"]
+    assert engine["OPTIONS"] == {"context_processors": ["native.processor"]}
+    assert engine["BACKEND"] == ("stoopwatch_sentry.template_backend.StoopwatchDjangoTemplates"
+                                 if enabled else "django.template.backends.django.DjangoTemplates")
+    if enabled:
+        assert engine["NAME"] == "django"
+        assert values["SENTRY_FEATURES"]["organizations:autofix-page"]
 
 
 def test_stock_sentry_template_renders_extension_with_native_csp_nonce(stock_source, monkeypatch, tmp_path):

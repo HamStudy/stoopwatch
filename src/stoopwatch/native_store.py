@@ -59,6 +59,14 @@ class NativeStore:
         return row["pending"]
 
     @staticmethod
+    async def stopping_point(connection, run_id):
+        row = await (await connection.execute(
+            "SELECT n.request->>'stopping_point' AS stopping_point FROM stoopwatch.native_requests n "
+            "JOIN stoopwatch.commands c ON c.id=n.command_id WHERE c.run_id=%s "
+            "ORDER BY c.accepted_revision DESC LIMIT 1", (run_id,))).fetchone()
+        return row["stopping_point"] if row else None
+
+    @staticmethod
     async def delivery_error(connection, run_id):
         row = await (await connection.execute(
             "SELECT n.last_error FROM stoopwatch.native_requests n JOIN stoopwatch.commands c ON c.id=n.command_id "

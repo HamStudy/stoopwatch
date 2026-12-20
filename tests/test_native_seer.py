@@ -89,6 +89,33 @@ async def test_unsupported_stages_are_explicit_and_never_queued(step):
     services.store.submit.assert_not_awaited()
 
 
+@pytest.mark.parametrize("stopping_point", ["code_changes", "open_pr"])
+async def test_unsupported_pipeline_stopping_points_are_never_queued(stopping_point):
+    services = service()
+    with pytest.raises(StoopwatchError, match="stops at investigation"):
+        await services.native.start(FeatureRequest.model_validate(feature(stopping_point=stopping_point)), PRINCIPAL)
+    services.store.submit.assert_not_awaited()
+
+
+async def test_requested_solution_uses_one_completed_report_and_persists_native_stop(store):
+    services = service()
+    services.store = store
+    request = FeatureRequest.model_validate(feature(stopping_point="solution"))
+    accepted = await services.native.start(request, PRINCIPAL)
+    job = await store.claim("fixture", 60)
+    await store.complete(job, {"report": REPORT, "brief": {"content": "validated brief"}})
+    run = await store.read(SCOPE, accepted["run_id"])
+    assert run["native_stopping_point"] == "solution" and len(run["commands"]) == 1
+    projected = project_state(run, PRINCIPAL, can_write=True)
+    artifacts = {item["key"]: item["data"] for block in projected["blocks"] for item in block["artifacts"]}
+    assert artifacts["root_cause"]["cause"] == REPORT["diagnosis"]
+    assert artifacts["solution"]["steps"] == [{"title": "Step 1", "description": "Proposed change"}]
+    assert artifacts["hunch"]["completed_stage"] == "investigate"
+    assert projected["metadata"]["stopping_point"] == "solution"
+    assert projected["blocks"][-1]["message"]["metadata"]["step"] == "solution"
+    assert not projected["repo_pr_states"] and await store.claim("unexpected", 60) is None
+
+
 def test_projection_uses_preserved_artifact_and_truthful_native_report_shapes():
     run = {"id": 1, "scope": SCOPE.model_dump(), "revision": 4, "status": "completed", "owner_user_id": 73,
         "current_stage": "investigate", "completed_stage": "investigate", "updated_at": "2026-12-19T00:00:00Z",

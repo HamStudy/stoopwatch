@@ -149,6 +149,36 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
             await self.store.submit(request("investigate", run_id=run_id,
                                            expected_revision=await self.current_revision(run_id)), PRINCIPAL)
 
+    async def test_hunch_root_rerun_preserves_prior_brief_until_success_then_invalidates_old_proposal(self):
+        from stoopwatch.capabilities.hunch import DEFINITION
+
+        self.store.definitions["hunch"] = DEFINITION
+        accepted = await self.store.submit(request(capability="hunch"), PRINCIPAL)
+        first = await self.store.claim("worker", 60)
+        await self.store.complete(first, {"brief": "first diagnosis"})
+        await self.store.submit(request("refine", capability="hunch", run_id=accepted.run_id,
+            expected_revision=await self.current_revision(accepted.run_id)), PRINCIPAL)
+        refined = await self.store.claim("worker", 60)
+        await self.store.complete(refined, {"brief": "old refined proposal"})
+        prior = (await self.store.read(SCOPE, accepted.run_id))["artifacts"]
+        rerun = request(capability="hunch", run_id=accepted.run_id,
+            expected_revision=await self.current_revision(accepted.run_id))
+        receipt = await self.store.submit(rerun, PRINCIPAL)
+        assert await self.store.submit(rerun, PRINCIPAL) == receipt
+        assert (await self.store.read(SCOPE, accepted.run_id))["artifacts"] == prior
+        failed = await self.store.claim("worker", 60)
+        assert failed.payload["artifacts"] == prior
+        await self.store.fail(failed, "model_truncated", "The model reply was cut off")
+        assert (await self.store.read(SCOPE, accepted.run_id))["artifacts"] == prior
+        retry = request(capability="hunch", run_id=accepted.run_id,
+            expected_revision=await self.current_revision(accepted.run_id))
+        await self.store.submit(retry, PRINCIPAL)
+        successful = await self.store.claim("worker", 60)
+        await self.store.complete(successful, {"brief": "new diagnosis"})
+        visible = await self.store.read(SCOPE, accepted.run_id)
+        assert visible["artifacts"] == {"investigate": {"brief": "new diagnosis"}}
+        assert visible["owner_user_id"] == 73 and visible["completed_stage"] == "investigate"
+
     async def test_multiple_pools_skip_locked_runs_and_heartbeat_fences_stale_owners(self):
         first = await self.store.submit(request(), PRINCIPAL)
         second = await self.store.submit(request(), PRINCIPAL)

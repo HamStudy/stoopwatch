@@ -180,7 +180,14 @@ def build_settings_urlpatterns(host):
 
     project = r"api/0/projects/(?P<organization_id_or_slug>[^/]+)/(?P<project_id_or_slug>[^/]+)/stoopwatch/settings/"
     organization = r"api/0/organizations/(?P<organization_id_or_slug>[^/]+)/stoopwatch/"
+    native_pages = [
+        re_path(r"^settings/(?P<organization_id_or_slug>[^/]+)/projects/(?P<project_id_or_slug>[^/]+)/seer/?$",
+                host.decorate(Page).as_view(), name="stoopwatch-native-project-settings"),
+        re_path(r"^settings/(?P<organization_id_or_slug>[^/]+)/seer/projects/(?P<project_id_or_slug>[^/]+)/?$",
+                host.decorate(Page).as_view(), name="stoopwatch-native-seer-project-settings"),
+    ] if getattr(settings, "STOOPWATCH_ENABLED", False) else []
     return [
+        *native_pages,
         re_path(r"^stoopwatch/(?P<organization_id_or_slug>[^/]+)/projects/(?P<project_id_or_slug>[^/]+)/settings/$",
                 host.decorate(Page).as_view(), name="stoopwatch-settings-page"),
         re_path("^" + project + "$", host.decorate(ProjectSettings).as_view(), name="stoopwatch-settings"),

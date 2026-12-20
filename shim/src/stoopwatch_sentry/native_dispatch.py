@@ -5,8 +5,9 @@ adapter uses the same pinned internal transport primitives after the shim's own 
 project authorization, rather than altering that client or its access policy.
 """
 
+import json
 import logging
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from django.utils.timezone import now
 from rest_framework.exceptions import APIException, NotAuthenticated, NotFound, ParseError, PermissionDenied
@@ -24,41 +25,76 @@ class NativeStateUnavailable(APIException):
 
 
 def command_body(value):
-    body = object_body(value)
-    allowed = {"step", "run_id", "sentry_run_id", "user_context", "hunch_request_id", "hunch_expected_revision"}
-    if set(body) - allowed:
-        raise ParseError("Unexpected investigation fields")
-    result = {"step": body.get("step", "root_cause")}
-    if not isinstance(result["step"], str) or result["step"] not in {"root_cause", "solution"}:
+    """Accept the stock browser/API contract; extensions belong only to our subclass."""
+    from rest_framework import serializers
+    from sentry.seer.endpoints.group_ai_autofix import ExplorerAutofixRequestSerializer
+
+    class HunchCommandSerializer(ExplorerAutofixRequestSerializer):
+        # Keep full project/user guidance; execution is bounded by model capacity.
+        user_context = serializers.CharField(required=False, allow_blank=True, trim_whitespace=False)
+        hunch_request_id = serializers.UUIDField(required=False)
+        hunch_expected_revision = serializers.IntegerField(required=False, min_value=0)
+
+    serializer = HunchCommandSerializer(data=object_body(value))
+    serializer.is_valid(raise_exception=True)
+    result = dict(serializer.validated_data)
+    if result["step"] not in {"root_cause", "solution"} or result.get("stopping_point") not in {None, "root_cause", "solution"}:
         raise ParseError("Hunch supports investigation and proposed fixes; code changes and pull requests are unavailable")
-    if "user_context" in body:
-        if not isinstance(body["user_context"], str):
-            raise ParseError("user_context must be text")
-        result["user_context"] = body["user_context"]
-    if "run_id" in body and "sentry_run_id" in body:
-        raise ParseError("Specify run_id or sentry_run_id, not both")
-    if "run_id" in body:
-        result["run_id"] = integer(body["run_id"], "run_id")
-    if "sentry_run_id" in body:
-        try:
-            result["sentry_run_id"] = str(UUID(body["sentry_run_id"]))
-        except (ValueError, TypeError, AttributeError):
-            raise ParseError("sentry_run_id must be a UUID") from None
+    if "run_id" in result:
+        result["run_id"] = integer(result["run_id"], "run_id")
+    for name in ("sentry_run_id", "hunch_request_id"):
+        if name in result:
+            result[name] = str(result[name])
+    # Native Sentry gives the UUID precedence when both identifiers are supplied.
+    if "sentry_run_id" in result:
+        result.pop("run_id", None)
+    if "insert_index" in result and result["insert_index"] < 0:
+        raise ParseError("insert_index must be nonnegative")
     continuing = "run_id" in result or "sentry_run_id" in result
-    if continuing:
-        try:
-            result["hunch_request_id"] = str(UUID(body["hunch_request_id"]))
-        except (KeyError, ValueError, TypeError, AttributeError):
-            raise ParseError("Continuation requires a Hunch request UUID") from None
-        revision = body.get("hunch_expected_revision")
-        if type(revision) is not int or revision < 0:
-            raise ParseError("Continuation requires a nonnegative current revision")
-        result["hunch_expected_revision"] = revision
-    elif result["step"] != "root_cause":
-        raise ParseError("Investigate this issue before requesting a proposed fix")
-    elif "hunch_request_id" in body or "hunch_expected_revision" in body:
-        raise ParseError("New investigations use Sentry's native run reference")
+    extensions = {"hunch_request_id", "hunch_expected_revision"}.intersection(result)
+    if extensions and (not continuing or len(extensions) != 2):
+        raise ParseError("Hunch continuation identity requires both a request UUID and current revision")
+    if not continuing and (result["step"] != "root_cause" or "insert_index" in result):
+        raise ParseError("Investigate this issue before continuing or re-running a step")
     return result
+
+
+def hunch_state(run, state, user_id):
+    """Find the authoritative Hunch revision and verify the initiating user."""
+    hunch = next((artifact.data for block in reversed(state.blocks) for artifact in block.artifacts
+                  if artifact.key == "hunch"), None)
+    if not isinstance(hunch, dict) or hunch.get("run_id") != run.seer_run_state_id or type(hunch.get("revision")) is not int:
+        raise NativeStateUnavailable("The investigation has no usable current revision. Refresh to retry.")
+    if hunch.get("owner_user_id") != user_id:
+        raise PermissionDenied("Only the initiating user may continue this investigation.")
+    return hunch
+
+
+def continuation_command(command, run, state, user_id):
+    """Bind an ordinary native continuation to its authorized current revision."""
+    if "hunch_request_id" in command:
+        return command
+    if state.status == "processing":
+        return Response({"detail": "A step is already running for this investigation", "code": "run_in_flight",
+                         "run_id": run.seer_run_state_id, "sentry_run_id": str(run.uuid)}, status=409)
+    hunch = hunch_state(run, state, user_id)
+    if hunch.get("delivery_pending"):
+        return Response({"detail": "Sentry is still receiving the previous result; retry shortly",
+                         "code": "run_in_flight", "run_id": run.seer_run_state_id,
+                         "sentry_run_id": str(run.uuid)}, status=409)
+    if "insert_index" in command:
+        index = command["insert_index"]
+        if index >= len(state.blocks) or (state.blocks[index].message.metadata or {}).get("step") != command["step"]:
+            raise ParseError("The selected block does not belong to the requested investigation step")
+    identity = {key: value for key, value in command.items() if key not in {"run_id", "sentry_run_id", "referrer"}}
+    identity.update(revision=hunch["revision"], user_id=user_id)
+    # Same run/revision/operation produces one command across concurrent requests.
+    # A native POST has no client nonce; a later explicit rerun is a new operation.
+    return {**command, "hunch_request_id": request_identity(run, identity), "hunch_expected_revision": hunch["revision"]}
+
+
+def request_identity(run, operation):
+    return str(uuid5(UUID(str(run.uuid)), json.dumps(operation, sort_keys=True, separators=(",", ":"))))
 
 
 def feature_payload(group, command, run_id=None):
@@ -74,9 +110,12 @@ def feature_payload(group, command, run_id=None):
         title=group.title or "Unknown error", culprit=group.culprit or "unknown",
         on_completion_hook=extract_hook_definition(AutofixOnCompletionHook, call_on_failure=True),
         step=step, step_args=RCAStepArgs() if step == AutofixStep.ROOT_CAUSE else SolutionStepArgs(),
-        existing_run_id=run_id, user_context=command.get("user_context"), stopping_point=step.value,
+        existing_run_id=run_id, user_context=command.get("user_context"),
+        stopping_point=command.get("stopping_point", step.value),
     ).dict()
-    # Hunch owns these fields. The native payload model remains untouched.
+    # A selected native block reruns its whole Hunch stage. It does not edit
+    # transcript history; completed output is replaced only after success.
+    # Hunch owns these identity fields. The native payload model remains untouched.
     if run_id is not None:
         payload.update(hunch_request_id=command["hunch_request_id"],
                        hunch_expected_revision=command["hunch_expected_revision"])
@@ -85,7 +124,11 @@ def feature_payload(group, command, run_id=None):
 
 def dispatch(request, group, command):
     from sentry.auth.principal import acting_user_id
-    from sentry.seer.agent.client_utils import enqueue_seer_run, get_proxy_headers, make_feature_run_request
+    from sentry.seer.agent.client_utils import (
+        enqueue_seer_run,
+        get_proxy_headers,
+        make_feature_run_request,
+    )
     from sentry.seer.autofix.feature.dispatch import require_autofix_run_for_group
     from sentry.seer.endpoints.utils import resolve_seer_run
     from sentry.seer.models import SeerPermissionError
@@ -103,7 +146,12 @@ def dispatch(request, group, command):
             existing = require_autofix_run_for_group(group, resolved.seer_run_state_id, sources=("autofix",))
         except SeerPermissionError:
             raise NotFound("The investigation does not belong to this issue") from None
-    body = {"feature_id": "autofix", "referrer": "stoopwatch",
+        if "hunch_request_id" not in command:
+            state = fetch_state(group, existing.run.seer_run_state_id, user_id)
+            command = continuation_command(command, existing.run, state, user_id)
+            if isinstance(command, Response):
+                return command.data, command.status_code
+    body = {"feature_id": "autofix", "referrer": command.get("referrer", "stoopwatch"),
             "payload": feature_payload(group, command, existing.run.seer_run_state_id if existing else None),
             "proxy_headers": get_proxy_headers(),
             "agent_run_options": {"enable_coding": False, "enable_write_pull_request": False,
@@ -113,11 +161,11 @@ def dispatch(request, group, command):
             SeerAgentRun.objects.create(
                 run=run, title=f"Hunch — {group.qualified_short_id or group.id}"[:256],
                 source="autofix", project=group.project, group=group,
-                extras={"referrer": "stoopwatch", "stopping_point": command["step"]},
+                extras={"referrer": body["referrer"], "stopping_point": command.get("stopping_point", command["step"])},
             )
         run = enqueue_seer_run(organization=group.organization, run_type=SeerRunType.FEATURE_RUN,
                                body=body, viewer_context=viewer, user_id=user_id,
-                               referrer="stoopwatch", on_run_created=create_agent_run, flush=True)
+                               referrer=body["referrer"], on_run_created=create_agent_run, flush=True)
     else:
         run = existing.run
         body.update(ref=str(run.uuid), external_idempotency_key=str(run.uuid))
@@ -128,55 +176,79 @@ def dispatch(request, group, command):
     return {"run_id": run.seer_run_state_id, "sentry_run_id": str(run.uuid), "feature_id": "autofix"}, 202
 
 
-def mirror_state(mirror, *, failed=False, unavailable=False):
+def mirror_state(mirror, *, failed=False):
     """Represent native lifecycle without inventing a Hunch report or revision."""
-    reason = "native_state_unavailable" if unavailable else "native_dispatch_failed" if failed else None
-    if unavailable:
-        message = "This saved investigation is unavailable from the configured service. Start a new investigation to continue."
-    elif failed:
+    reason = "native_dispatch_failed" if failed else None
+    if failed:
         message = "Sentry could not start this investigation. Check service logs before retrying."
     else:
         message = "Sentry is creating the investigation. Waiting for the service to acknowledge it."
     return {"autofix": {"run_id": mirror.run.seer_run_state_id, "sentry_run_id": str(mirror.run.uuid),
-        "feature_id": "autofix", "status": "error" if failed or unavailable else "processing", "blocks": [],
+        "feature_id": "autofix", "status": "error" if failed else "processing", "blocks": [],
         "failure_reason": reason,
-        "stoopwatch": {"mirror_pending": not (failed or unavailable), "mirror_failed": failed,
-                       "mirror_unavailable": unavailable, "owner_user_id": mirror.run.user_id, "message": message}}}
+        "stoopwatch": {"mirror_pending": not failed, "mirror_failed": failed, "owner_user_id": mirror.run.user_id, "message": message}}}
 
 
-def read(request, group):
-    from sentry.auth.principal import acting_user_id
+def fetch_state(group, run_id, user_id):
+    """Read current native state, preserving safe access and dependency errors."""
     from sentry.seer.agent.client_utils import fetch_run_status
-    from sentry.seer.models.run import SeerAgentRun, SeerRunMirrorStatus
 
-    mirror = (SeerAgentRun.objects.filter(run__organization_id=group.organization.id, run__referrer="stoopwatch",
-        source="autofix", group_id=group.id, project_id=group.project_id).select_related("run").order_by("-run__last_triggered_at").first())
-    if mirror is None:
-        return {"autofix": None}
-    failed = mirror.run.mirror_status == SeerRunMirrorStatus.FAILED
-    if failed or mirror.run.seer_run_state_id is None:
-        return mirror_state(mirror, failed=failed)
     try:
-        state = fetch_run_status(mirror.run.seer_run_state_id, group.organization,
-            viewer_context={"organization_id": group.organization.id, "user_id": acting_user_id(request.user)})
+        return fetch_run_status(run_id, group.organization,
+            viewer_context={"organization_id": group.organization.id, "user_id": user_id})
     except Exception as error:
         from sentry.seer.models import SeerApiError
 
         if not isinstance(error, SeerApiError):
             raise
         if error.status == 404:
-            return mirror_state(mirror, unavailable=True)
+            raise NotFound("The investigation state was not found in the configured service.") from None
         if error.status == 401:
             raise NotAuthenticated("The investigation service could not authenticate this request.") from None
         if error.status == 403:
             raise PermissionDenied("Current access does not permit reading this investigation.") from None
         logger.warning("native_state_failed organization_id=%s project_id=%s group_id=%s run_id=%s upstream_status=%s",
-            group.organization.id, group.project_id, group.id, mirror.run.seer_run_state_id, error.status,
+            group.organization.id, group.project_id, group.id, run_id, error.status,
             extra={"organization_id": group.organization.id, "project_id": group.project_id, "group_id": group.id,
-                   "run_id": mirror.run.seer_run_state_id, "upstream_status": error.status})
+                   "run_id": run_id, "upstream_status": error.status})
         raise NativeStateUnavailable() from None
+
+
+def read(request, group):
+    from sentry.auth.principal import acting_user_id
+    from sentry.seer.models.run import SeerAgentRun, SeerRunMirrorStatus
+
+    mirror = (SeerAgentRun.objects.filter(run__organization_id=group.organization.id,
+        source="autofix", group_id=group.id, project_id=group.project_id).select_related("run").order_by("-run__last_triggered_at").first())
+    if mirror is None:
+        return {"autofix": None}
+    failed = mirror.run.mirror_status == SeerRunMirrorStatus.FAILED
+    if failed or mirror.run.seer_run_state_id is None:
+        return mirror_state(mirror, failed=failed)
+    state = fetch_state(group, mirror.run.seer_run_state_id, acting_user_id(request.user))
     return {"autofix": {"run_id": state.run_id, "sentry_run_id": str(mirror.run.uuid), "feature_id": "autofix",
         "status": state.status, "failure_reason": state.failure_reason,
         "blocks": [block.dict() for block in state.blocks], "updated_at": state.updated_at,
         "pending_user_input": state.pending_user_input.dict() if state.pending_user_input else None,
         "repo_pr_states": {}, "coding_agents": {}}}
+
+
+def repository_state(state):
+    """Expose repositories actually inspected by the authorized completed stage."""
+    run = state.get("autofix")
+    if run is None:
+        return {"repos": []}
+    hunch = next((artifact["data"] for block in reversed(run.get("blocks", []))
+                  for artifact in block["artifacts"] if artifact["key"] == "hunch"), {})
+    repos = []
+    for repository in hunch.get("repositories", []):
+        owner, _, name = repository["full_name"].rpartition("/")
+        repos.append({"name": name, "owner": owner, "repo_name": repository["full_name"],
+            "provider": repository["provider"], "external_id": repository["external_id"],
+            "integration_id": repository.get("integration_id"),
+            # Hunch records the inspected branch, which need not be the default.
+            "default_branch": "",
+            "has_read_access": True, "has_write_access": False,
+            "stoopwatch": {"checked_out_branch": repository["branch"], "commit": repository["commit"],
+                           "access": "read_only"}})
+    return {"repos": repos}

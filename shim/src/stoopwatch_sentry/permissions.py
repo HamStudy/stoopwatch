@@ -8,3 +8,10 @@ class InvestigationWriteVisibility(BasePermission):
     # optional write-capability query without changing the required read scope
     # in the endpoint's independent GroupPermission admission check.
     scope_map = {"GET": ["seer:write"], "POST": ["seer:write"]}
+
+
+class ProjectInvestigationVisibility(BasePermission):
+    # Organization routes additionally authorize each issue's project. Declare
+    # those queried scopes without weakening the independent org admission.
+    scope_map = {method: ["event:read", "event:write", "event:admin", "seer:write", "org:write", "org:admin"]
+                 for method in ("GET", "POST")}

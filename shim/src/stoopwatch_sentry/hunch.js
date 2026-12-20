@@ -1,3 +1,4 @@
+import {renderMarkdown} from "./markdown.js";
 import {HunchApi, HunchError, PendingAction, isActive, needsPolling, runIdentity} from "./hunch-model.js";
 
 /** A standalone view of the native run, launched from the ordinary issue action bar. */
@@ -69,7 +70,6 @@ export class HunchPage {
     const labels = {queued: "Investigation queued", running: state?.current_stage === "refine" ? "Refining the brief and proposed fix…" : "Investigating the issue…", completed: "Investigation complete", failed: "Investigation failed", cancelled: "Investigation cancelled"};
     let status;
     if (this.awaitingRun !== null) status = "Waiting for the accepted investigation to appear…";
-    else if (state?.mirror_unavailable) status = state.message || "Saved investigation unavailable. Start a new investigation to continue.";
     else if (state?.mirror_failed) status = state.message || "Investigation could not be started";
     else if (state?.mirror_pending) status = state.message || "Sentry is starting the investigation…";
     else if (state) status = labels[state.status];
@@ -104,6 +104,7 @@ export class HunchPage {
     this.el("empty-hint").hidden = !!state;
     this.renderReport(state?.report || null);
   }
+  markdown(target, text, inline = false) { renderMarkdown(target, text, {inline}); }
   renderReport(report) {
     const signature = JSON.stringify(report);
     if (signature === this.lastReport) return;
@@ -122,13 +123,14 @@ export class HunchPage {
       if (list) {
         const items = element("ul", undefined, outer);
         for (const item of value) {
-          const row = element("li", code ? undefined : item, items);
+          const row = element("li", undefined, items);
           if (code) element("pre", item, row);
+          else { row.className = "markdown"; this.markdown(row, item); }
         }
-      } else element("p", value, outer);
+      } else this.markdown(element("div", undefined, outer, "markdown"), value);
     };
     if (report.status === "needs_context") element("p", "More context is needed before this proposal can be treated as ready. See the open questions below.", target, "notice warning");
-    element("p", report.summary, target, "report-summary");
+    this.markdown(element("div", undefined, target, "report-summary markdown"), report.summary);
     section("Diagnosis", report.diagnosis);
     if (report.diagnosis_evidence_ids?.length) element("p", `Supporting evidence: ${report.diagnosis_evidence_ids.join(", ")}`, target, "muted");
     section("Proposed fix", report.proposed_fix, {list: true});
@@ -141,7 +143,7 @@ export class HunchPage {
       const list = element("ul", undefined, details, "evidence-list");
       for (const evidence of report.evidence) {
         const item = element("li", undefined, list);
-        element("strong", evidence.id, item); element("code", evidence.source, item); element("p", evidence.observation, item);
+        element("strong", evidence.id, item); element("code", evidence.source, item); this.markdown(element("div", undefined, item, "markdown"), evidence.observation);
       }
     }
     section("Alternative explanations", report.alternatives, {list: true, details: true});

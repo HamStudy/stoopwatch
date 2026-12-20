@@ -289,3 +289,18 @@ def test_page_substitutes_setup_endpoints_and_module_assets():
         assert endpoint in page
     assert "@@" not in page
     assert 'type="module"' in page
+
+
+@pytest.mark.parametrize("page", [
+    f"/settings/{ORG}/projects/4/seer/", f"/settings/{ORG}/seer/projects/4/",
+])
+def test_native_project_settings_entry_uses_owned_page_and_native_authorization(page):
+    client = Client()
+    response = client.get(page)
+    assert response.status_code == 200
+    assert b'Give Hunch the right model' in response.content
+    assert b'settings.js' in response.content
+    assert client.get(page, HTTP_X_ANONYMOUS="1").status_code == 403
+    assert client.get(page.replace('/4/', '/99/')).status_code == 404
+    host.ai = False
+    assert client.get(page).status_code == 403

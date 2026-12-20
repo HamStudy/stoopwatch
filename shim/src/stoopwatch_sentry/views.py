@@ -189,7 +189,9 @@ def build_urlpatterns(host):
 
     def asset(request, name):
         if name not in {"settings.js", "settings-model.js", "settings.css", "hunch.js", "hunch-model.js",
-                        "hunch.css", "launcher.js", "launcher-module.js", "launcher.css"}:
+                        "hunch.css", "launcher.js", "launcher-module.js", "launcher.css", "theme.js", "theme.css",
+                        "markdown.js", "vendor-marked.js", "vendor-dompurify.js", "hub.js", "hub.css",
+                        "native-enhancements.js"}:
             raise Http404()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
@@ -197,7 +199,7 @@ def build_urlpatterns(host):
         return response
 
     page_patterns = [
-        re_path(r"^organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/autofix/$",
+        re_path(r"^stoopwatch/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/$",
                 host.decorate(InvestigationPage).as_view(), name="stoopwatch-investigation"),
     ] if getattr(settings, "STOOPWATCH_ENABLED", False) else []
     return [

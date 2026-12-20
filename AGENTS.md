@@ -4,7 +4,7 @@
 
 **Never patch Sentry.** This is an explicit user requirement, not a preference.
 Do not edit or replace Sentry source, templates, compiled frontend assets, imported
-functions/classes, or bootstrap identity. Do not add a source overlay, frontend
+functions/classes. Do not add a source overlay, frontend
 rebuild, or runtime monkey-patch as an installation requirement.
 
 Integrate through stock Sentry settings, Django app/URLconf composition and the
@@ -12,10 +12,13 @@ existing Seer run, signed transport, callback and SCM contracts. Keep adaptation
 inside the separately installed `stoopwatch_sentry` namespace. The sample Sentry
 image may add that package; it must not replace Sentry-owned files or dependencies.
 
-Hunch must be reachable from the normal issue interface. The stock
-`INJECTED_SCRIPT_ASSETS` extension hook may load the owned launcher and open an
-owned Hunch/settings popup. Do not describe that popup as Sentry's unchanged React
-Seer panel or imply that the script hook is Seer-specific. Native `seer` protocol
+Both the native issue Autofix tab and main Seer entry must work. Configure the
+shim's Django template backend and client-config view to enable the native
+browser capability on these surfaces. Preserve server SELF_HOSTED mode and
+authentication; document the scoped browser flag and test its side effects.
+The stock `INJECTED_SCRIPT_ASSETS` extension hook may enhance the native UI and
+open owned Hunch/settings popups. Do not describe those popups as Sentry's React
+panel or imply that the script hook is Seer-specific. Native `seer` protocol
 names are compatible identifiers; public branding remains Hunch/Stoopwatch.
 
 If an upstream change prevents a capability within this boundary, report the

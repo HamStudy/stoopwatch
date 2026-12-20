@@ -8,12 +8,26 @@ INSTALLED_APPS = (*INSTALLED_APPS, "stoopwatch_sentry.apps.StoopwatchSentryConfi
 ROOT_URLCONF = "stoopwatch_sentry.urls"
 STOOPWATCH_ENABLED = os.environ.get("STOOPWATCH_ENABLED", "true").lower() == "true"
 # Stock Sentry renders these configured script URLs with its normal CSP nonce.
-# The asset belongs to the shim; no native JavaScript or bootstrap values change.
+# Assets and the configured template backend belong to the installed shim.
 if STOOPWATCH_ENABLED:
     INJECTED_SCRIPT_ASSETS = [
         *INJECTED_SCRIPT_ASSETS,
-        "/stoopwatch/assets/launcher.js?v=0.4.0a1",
+        "/stoopwatch/assets/launcher.js?v=0.5.0a1",
     ]
+    # Keep the native engine options and alias. Only the browser capability
+    # context on native Seer surfaces is adapted; native templates are unchanged.
+    TEMPLATES = [
+        {**engine, "NAME": engine.get("NAME", "django"),
+         "BACKEND": "stoopwatch_sentry.template_backend.StoopwatchDjangoTemplates"}
+        if engine["BACKEND"] == "django.template.backends.django.DjangoTemplates" else engine
+        for engine in TEMPLATES
+    ]
+    SENTRY_FEATURES["organizations:autofix-page"] = True
+    SENTRY_FEATURES["organizations:seer-added"] = True
+    # The stock main Seer navigation requires a child surface. Its Automations
+    # URL is served by the Hunch hub; scheduled-workflow APIs remain unavailable.
+    SENTRY_FEATURES["organizations:seer-primary-nav"] = True
+    SENTRY_FEATURES["organizations:seer-automations"] = True
 STOOPWATCH_URL = os.environ["STOOPWATCH_URL"]
 STOOPWATCH_TIMEOUT = float(os.environ.get("STOOPWATCH_TIMEOUT", "30"))
 

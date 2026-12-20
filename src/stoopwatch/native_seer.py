@@ -88,6 +88,8 @@ def project_state(run, principal, *, can_write):
              "scope": run["scope"], "status": run["status"], "current_stage": run["current_stage"],
              "completed_stage": run["completed_stage"], "owner_user_id": run["owner_user_id"],
              "brief_available": bool(latest.get("brief")), "error": error, "report": report,
+             "repositories": [{key: repository[key] for key in ("repository_id", "external_id", "provider", "full_name",
+                 "integration_id", "branch", "commit") if key in repository} for repository in latest.get("repositories", [])],
              "can_refine": bool(owner and can_write and run.get("project_enabled", True) and report and run["status"] in {"completed", "failed"}
                                 and not delivery_pending),
              "can_cancel": bool(owner and can_write and run["status"] in {"queued", "running"}),
@@ -96,8 +98,18 @@ def project_state(run, principal, *, can_write):
                  "message": "Hunch could not notify Sentry of this result. Delivery will retry automatically."}
                  if run.get("native_delivery_error") else None)}
     blocks = []
+    reports = dict(run["artifacts"])
+    # An investigation already produces a validated proposed fix. A native
+    # root-cause→solution request can publish both pieces from that same report;
+    # it does not invent a second model stage or automatically execute code.
+    complete_proposal = (run.get("native_stopping_point") == "solution"
+                         and run["completed_stage"] == "investigate")
+    if complete_proposal:
+        reports["refine"] = reports.get("investigate")
+        if run["status"] == "completed":
+            current_step = "solution"
     for stage, step in STEPS.items():
-        result = run["artifacts"].get(step)
+        result = reports.get(step)
         if result is None:
             continue
         value = result["report"]
@@ -109,8 +121,10 @@ def project_state(run, principal, *, can_write):
             native = artifact("solution", {"one_line_summary": value["summary"], "steps": [
                 {"title": f"Step {index}", "description": text}
                 for index, text in enumerate(value["proposed_fix"], 1)]}, "Hunch proposed fix")
+        content = (f"## Hunch: root cause\n\n{value['diagnosis']}" if stage == "root_cause" else
+                   "## Hunch: proposed fix\n\n" + "\n".join(f"{index}. {text}" for index, text in enumerate(value["proposed_fix"], 1)))
         blocks.append({"id": f"hunch-{run['id']}-{stage}", "timestamp": run["updated_at"], "loading": False,
-            "message": {"role": "assistant", "content": value["summary"], "metadata": {"step": stage}},
+            "message": {"role": "assistant", "content": content, "metadata": {"step": stage}},
             "artifacts": [native]})
     if error:
         text = error["message"]
@@ -168,6 +182,8 @@ class NativeSeer:
             raise StoopwatchError("unsupported", "Hunch supports investigation and proposed fixes; code changes and pull requests are not available")
         if request.ref != request.external_idempotency_key:
             raise StoopwatchError("invalid_request", "The native run reference and idempotency key must match")
+        if payload.stopping_point not in {None, "root_cause", "solution"}:
+            raise StoopwatchError("unsupported", "Hunch stops at investigation or a proposed fix; code changes and publication are unavailable")
         if payload.insert_index is not None:
             raise StoopwatchError("unsupported", "Hunch does not support editing previous conversation blocks")
         # Native repository pins are untrusted suggestions, not access grants
@@ -188,6 +204,7 @@ class NativeSeer:
         elif payload.hunch_request_id is not None or payload.hunch_expected_revision is not None:
             raise StoopwatchError("invalid_request", "New investigations use Sentry's native run reference")
         native = {"feature_id": "autofix", "step": payload.step, "run_uuid": str(request.ref),
+                  "stopping_point": payload.stopping_point or payload.step,
                   "hook": payload.on_completion_hook.model_dump(mode="json")}
         accepted = await service.store.submit(StageRequest(request_id=payload.hunch_request_id or request.ref,
             scope=scope, capability="hunch", stage=STEPS[payload.step], run_id=payload.existing_run_id,

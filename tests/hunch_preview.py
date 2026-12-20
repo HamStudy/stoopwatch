@@ -96,7 +96,7 @@ def handler_for(fixture):
             path = urlsplit(self.path).path
             if path.startswith("/stoopwatch/assets/"):
                 name = path.rsplit("/", 1)[-1]
-                if name in {"launcher.js", "launcher-module.js", "launcher.css", "hunch.js", "hunch-model.js", "hunch.css"}:
+                if name in {"launcher.js", "launcher-module.js", "launcher.css", "hunch.js", "hunch-model.js", "hunch.css", "theme.js", "theme.css", "markdown.js", "vendor-marked.js", "vendor-dompurify.js"}:
                     return self.respond((ASSETS / name).read_bytes(), content_type="text/css" if name.endswith(".css") else "application/javascript")
             if path == API + "setup/":
                 return self.respond({"stoopwatch": {"ready": fixture.initial != "unconfigured",

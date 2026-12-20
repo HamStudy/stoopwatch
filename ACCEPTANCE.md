@@ -1,7 +1,7 @@
 # Acceptance and release checks
 
 This document separates local evidence from an installed Sentry deployment test.
-Release **0.4.0a1** uses the separate shim and stock Sentry extension/Seer contracts.
+Release **0.5.0a1** uses the separate shim and stock Sentry extension/Seer contracts.
 No Sentry source modifications, replacement bundles or runtime monkey-patches
 are allowed. No production Sentry or Kubernetes deployment is changed by these
 checks.
@@ -28,23 +28,26 @@ The release checks cover:
   wheel-install check verifies existing Sentry bytes stay unchanged. The sample
   image recipe copies only the shim package and has no source/asset overlay.
 
-Local results on **2026-12-19**, using the final **0.4.0a1** wheels:
+Local validation on **2026-12-19** for **0.5.0a1**:
 
-- **489 Python tests passed, zero skipped**, with disposable local PostgreSQL,
-  pristine pinned source and wheel-install checks enabled. Native dispatch,
-  payload/state parsing, completion stopping decisions and scope auditing are
-  exercised using unchanged upstream code with explicit fixture boundaries.
-- **50 JavaScript tests passed** for configuration, investigation and the launcher.
-- The actual stock compiled Sentry frontend passed issue launch → Hunch popup →
-  settings popup → Markdown download → issue-list/second-issue/back navigation.
-  All **7,897** distribution files matched the original asset-tree digest;
-  `isSelfHosted` stayed true. Nonce/`strict-dynamic` CSP was enforced, service
-  workers were blocked in the test context, and external traffic was blocked.
-- The owned popup was visually checked at desktop/mobile widths and exercised
-  through investigation, progress, completion and refinement with the previous
-  report retained. Browser APIs/results were synthetic; no model call was made.
-- Both wheels built; Ruff, whitespace and documentation-link checks passed.
-  Independent review found no remaining blocking issue or core-mutation path.
+- **640 Python tests passed, zero skipped**, including disposable PostgreSQL,
+  unchanged-source oracles, native settings/overview/summary and wheel checks.
+- **64 Node tests passed** for settings, reports, hub, navigation boundaries and
+  the unchanged native summary consumer.
+- The actual stock frontend browser workflow passed, including an unconfigured
+  project opening model settings instead of dispatching a failing investigation.
+- Separate Chromium checks passed for hub pagination, permissions, Markdown
+  safety and light/dark/mobile presentation. Independent adversarial review
+  findings were fixed and regression-tested.
+- Backend and shim wheels built; Ruff, whitespace and documentation links passed.
+  Final wheel-install checks passed after rebuilding the packaged UI changes.
+
+The stock-asset browser check now exercises the actual native Autofix tab, start
+and plan requests, native main Seer navigation, Hunch hub, code-action handoff,
+settings, Markdown download, scoped navigation and preserved self-hosted alerts.
+All 7,897 original distribution assets are hash-verified before the test. Browser
+API responses are synthetic and external requests are blocked. Owned pages are
+also checked in light/dark themes and at mobile widths.
 
 No OCI image was built or deployed, and no live Sentry, Kubernetes cluster, real
 model account or production database was used. Local browser servers and the
@@ -71,15 +74,19 @@ uv build --wheel --out-dir dist
 uv build --project shim --wheel --out-dir dist/sentry-shim
 export STOOPWATCH_TEST_DATABASE_URL=postgresql://USER@127.0.0.1:PORT/stoopwatch_test
 export STOOPWATCH_SENTRY_SOURCE=/build/sentry-26.11.0
-export STOOPWATCH_SHIM_WHEEL="$PWD/dist/sentry-shim/stoopwatch_sentry_shim-0.4.0a1-py3-none-any.whl"
+export STOOPWATCH_SHIM_WHEEL="$PWD/dist/sentry-shim/stoopwatch_sentry_shim-0.5.0a1-py3-none-any.whl"
 uv run --no-sync pytest -q
-node --test tests/test_settings_page.mjs tests/test_hunch_page.mjs
+export STOOPWATCH_TEST_PYTHON="$PWD/.venv/bin/python"
+# Native summary-consumer tests transpile a small unchanged upstream function:
+export STOOPWATCH_TYPESCRIPT_MODULE=/tools/node_modules/typescript/lib/typescript.js
+node --test tests/test_settings_page.mjs tests/test_hunch_page.mjs tests/test_hub.mjs tests/test_native_summary_ui.mjs
 uv run --no-sync ruff check src shim tests
 ```
 
 Provider fixture tests bind localhost ports; skills tests require ICU. Inspect
 skips: database, pinned-source and built-wheel checks require the corresponding
-environment variables. The source oracles execute selected unchanged native
+environment variables. The native summary consumer requires the TypeScript module path above; without it,
+its two Node checks explicitly skip. The source oracles execute selected unchanged native
 functions with their service boundaries supplied by fixtures; they do not boot
 Sentry. The source pin is a tested compatibility boundary, not a guarantee for
 other Sentry releases. The shim image guide requires no Sentry frontend build.
@@ -96,11 +103,11 @@ export STOOPWATCH_PLAYWRIGHT_MODULE=/tools/node_modules/playwright/index.mjs
 node tests/test_stock_sentry_browser.mjs
 ```
 
-This checks stock issue rendering, the Hunch action, native SPA navigation,
-popup/settings access and Markdown download with synthetic responses. It also
+This checks the native Autofix tab and Seer navigation, actual start/plan request
+shapes, Hunch handoff/hub, settings and Markdown download with synthetic responses. It also
 exercises nonce-based `strict-dynamic` CSP, disables service workers in the test
-context so request interception is complete, and checks that Sentry remains
-self-hosted. It does
+context so request interception is complete, and checks unchanged server-mode
+metadata plus browser capability restoration outside the native AI scope. It does
 not require an installed Sentry service or make an LLM call. The separate
 `tests/hunch_preview.py` fixture supports visual checks of investigation,
 refinement and failure states using the actual owned popup assets.
@@ -113,16 +120,18 @@ Sentry, modify source or execute proposed verification commands.
 
 ## Installed-Sentry acceptance
 
-Use an isolated Sentry installation/project, matching **0.4.0a1** backend and shim,
+Use an isolated Sentry installation/project, matching **0.5.0a1** backend and shim,
 stock **26.11.0** source/frontend, and a dedicated backend database at schema 2.
 Use the intended ingress, SSO/session middleware and custom image additions.
 There is no automatic migration from earlier Stoopwatch state or settings.
 
-1. Open an issue normally. Confirm the Hunch action appears in the normal
-   toolbar through the stock script-extension setting and opens the owned popup.
-   Verify popup blocking offers a usable normal link. Sentry must retain its
-   self-hosted identity, original source files and compiled asset hashes.
-   Confirm organization AI opt-out still prevents investigations.
+1. Open an issue normally and select the actual native Autofix tab. Confirm the
+   native main Seer entry opens Hunch's hub and native Seer settings open owned
+   model configuration. Verify popup blocking leaves a usable destination. Check
+   unchanged Sentry source/compiled assets and server SELF_HOSTED mode. Browser
+   `isSelfHosted` is scoped false only on the documented AI surfaces; ordinary
+   pages and source-map diagnostics retain true. Check health alerts, back/forward
+   navigation, source-map wizard copy buttons and organization AI opt-out.
 2. With no configured model, open settings from that panel. Choose a provider,
    model and credentials; use **Save and use for this project**. Confirm popup
    save/close refreshes readiness and credential values never return to the UI.
@@ -131,10 +140,11 @@ There is no automatic migration from earlier Stoopwatch state or settings.
    private submodule, an in-workspace symlink, a large source file and a
    `skills-lock.json` entry. Confirm source/skill evidence and exact pins appear
    in the brief. An issue-only project must also be usable without repositories.
-4. Investigate from that popup. Verify actual native Sentry run records,
+4. Start analysis and request a plan from the native Autofix tab. Verify actual native Sentry run records,
    progress polling, Hunch findings and complete `hunch.md`. Check that native
    result and completion-hook callbacks settle the run. No code-change or PR
-   claim should appear.
+   claim should appear. The native code-fix action must open the handoff, not
+   submit unsupported work. Verify root-cause retry and native run selection too.
 5. Refine twice on the same native run, including identical user guidance. Check
    distinct command request IDs, current revisions and an updated complete brief.
    Retry a failed transport request; it must not execute the same command twice.

@@ -8,7 +8,7 @@ export function hunchState(response) {
   if (run === null) return null;
   if (!run || !Array.isArray(run.blocks)) throw new HunchError("Sentry returned an unreadable investigation. Refresh to retry.");
   if ((run.run_id === null || Number.isSafeInteger(run.run_id) && run.run_id > 0) && typeof run.sentry_run_id === "string" && typeof run.stoopwatch?.mirror_pending === "boolean" &&
-      typeof run.stoopwatch.mirror_failed === "boolean" && (run.stoopwatch.mirror_pending || run.stoopwatch.mirror_failed || run.stoopwatch.mirror_unavailable === true)) {
+      typeof run.stoopwatch.mirror_failed === "boolean" && (run.stoopwatch.mirror_pending || run.stoopwatch.mirror_failed)) {
     return {sentry_run_id: run.sentry_run_id, native_status: run.status, ...run.stoopwatch};
   }
   const value = run.blocks.flatMap(block => block.artifacts || []).findLast(item => item.key === "hunch")?.data;

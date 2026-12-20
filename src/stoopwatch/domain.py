@@ -51,6 +51,7 @@ class CapabilityDefinition:
     name: str
     initial_stage: str
     transitions: dict[str, set[str]]
+    invalidates: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def stages(self) -> set[str]:

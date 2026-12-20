@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
+import {createHash} from "node:crypto";
 
 const asset = name => readFileSync(new URL(`../shim/src/stoopwatch_sentry/${name}`, import.meta.url), "utf8");
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const modelUrl = moduleUrl(asset("hunch-model.js"));
 const {HunchApi, HunchError, PendingAction, hunchState, setupState, isActive, needsPolling, runIdentity} = await import(modelUrl);
-const {HunchPage} = await import(moduleUrl(asset("hunch.js").replace('"./hunch-model.js"', JSON.stringify(modelUrl))));
-const {issueLocation, installLauncher} = await import(moduleUrl(asset("launcher-module.js")));
+const {HunchPage} = await import(new URL("../shim/src/stoopwatch_sentry/hunch.js", import.meta.url));
+const {issueLocation, installLauncher, nativeSeerScope, installScopeNavigation} = await import(moduleUrl(asset("launcher-module.js")));
 const report = {summary: "Observed failure", diagnosis: "Verified cause", confidence: "likely", evidence: [{id: "E1", source: "repository:file", observation: "Actual evidence"}], proposed_fix: ["Proposed fix"], unknowns: []};
 const state = (changes = {}) => ({run_id: 19, revision: 3, status: "completed", current_stage: "investigate", owner_user_id: 7, brief_available: true, can_cancel: false, can_refine: true, delivery_pending: false, report, ...changes});
 const response = value => ({autofix: {run_id: value.run_id, sentry_run_id: "native-id", blocks: [{artifacts: [{key: "hunch", data: value}]}]}});
@@ -107,14 +108,6 @@ test("native outbox pending blocks mutations and failed admission exposes a new 
   assert.equal(node("start").disabled, false); assert.equal(node("status").textContent, "Delivery failed");
 });
 
-test("unavailable saved service state permits a new investigation without inventing a failed report", () => {
-  const unavailable = hunchState({autofix: {run_id: 19, sentry_run_id: "old-service-run", blocks: [], stoopwatch: {mirror_pending: false, mirror_failed: false, mirror_unavailable: true, message: "Saved investigation unavailable; start a new investigation."}}});
-  assert.equal(unavailable.run_id, undefined); assert.equal(unavailable.revision, undefined); assert.equal(unavailable.report, undefined);
-  assert.equal(isActive(unavailable), false); assert.equal(needsPolling(unavailable), false);
-  const {page, node} = pageFixture(); page.state = unavailable; page.render();
-  assert.equal(node("start").disabled, false); assert.equal(node("status").textContent, unavailable.message);
-  for (const action of ["retry", "refine", "cancel", "download"]) assert.equal(node(action).hidden, true);
-});
 
 test("lost start response is polled, never automatically resubmitted, and requires consent to repeat", async () => {
   let posts = 0;
@@ -140,7 +133,7 @@ test("concurrent refresh callers share one read and settings refresh preserves d
 });
 
 test("launcher resolves ordinary issue routes and preserves org and issue across tabs", () => {
-  assert.deepEqual(issueLocation("/organizations/team/issues/71/events/"), {organization: "team", issue: "71", href: "/organizations/team/issues/71/autofix/"});
+  assert.deepEqual(issueLocation("/organizations/team/issues/71/events/"), {organization: "team", issue: "71", href: "/stoopwatch/team/issues/71/"});
   assert.equal(issueLocation("/organizations/team/issues/"), null);
   assert.equal(issueLocation("/settings/team/"), null);
 });
@@ -159,11 +152,11 @@ test("launcher owns only its host, follows SPA route/toolbar replacement, and re
     open(url) {opened = url; return null;}};
   const cleanup = installLauncher(doc, win); nextFrame();
   assert.equal(installLauncher(doc, win), cleanup);
-  const host = toolbar.children[0], link = host.shadowRoot.querySelector("a"); assert.equal(link.href, "/organizations/team/issues/71/autofix/");
+  const host = toolbar.children[0], link = host.shadowRoot.querySelector("a"); assert.equal(link.href, "/stoopwatch/team/issues/71/");
   link.click({button: 0, preventDefault() {prevented = true;}}); assert.equal(opened, link.href); assert.equal(prevented, false);
   win.open = () => ({focus() {}}); link.click({button: 0, preventDefault() {prevented = true;}}); assert.equal(prevented, true);
   toolbar = makeNode(); win.location.pathname = "/organizations/team/issues/72/"; callback(); nextFrame();
-  assert.equal(toolbar.children[0], host); assert.equal(link.href, "/organizations/team/issues/72/autofix/");
+  assert.equal(toolbar.children[0], host); assert.equal(link.href, "/stoopwatch/team/issues/72/");
   win.location.pathname = "/organizations/team/issues/"; events.get("popstate")(); nextFrame(); assert.equal(host.removed, true);
   cleanup(); assert.equal(events.size, 0);
 });
@@ -178,16 +171,81 @@ test("launcher can load from the stock head before body exists and cleans up its
   cleanup(); assert.equal(events.size, 0);
 });
 
-test("owned report UI renders model data as text and never executes or interprets its markup", () => {
+test("report fields use the shared safe Markdown renderer while source IDs and commands remain literal", () => {
   const nodes = [];
   const makeNode = tag => ({tag, children: [], append(child) {this.children.push(child);}, replaceChildren() {this.children = [];}});
   const target = makeNode("div"), fields = {report: target, findings: {}, confidence: {}};
   const page = Object.create(HunchPage.prototype);
   page.el = id => fields[id]; page.text = (id, value) => {fields[id].textContent = value;};
   page.doc = {createElement(tag) {const node = makeNode(tag); nodes.push(node); return node;}};
+  page.markdown = (target, value) => {target.markdown = value;};
   page.renderReport({...report, summary: "<img src=x onerror=steal()>", verification_commands: ["rm -rf / # proposed text only"]});
-  assert.ok(nodes.some(node => node.textContent === "<img src=x onerror=steal()>"));
+  assert.ok(nodes.some(node => node.markdown === "<img src=x onerror=steal()>"));
   assert.ok(nodes.some(node => node.tag === "code" && node.textContent === "repository:file"));
   assert.ok(nodes.some(node => node.tag === "pre" && node.textContent === "rm -rf / # proposed text only"));
   assert.equal(nodes.some(node => ["img", "script"].includes(node.tag)), false);
+});
+
+const {inheritedTheme, installTheme} = await import(new URL("../shim/src/stoopwatch_sentry/theme.js", import.meta.url));
+
+test("appearance reads the native opener's color scheme without modifying its document", () => {
+  const source = {documentElement: {dataset: {}}, querySelector: () => ({content: "dark"}), body: {classList: {contains: () => false}}};
+  const win = {location: {origin: "http://fixture"}, opener: {closed: false, location: {origin: "http://fixture"}, document: source}};
+  assert.deepEqual(inheritedTheme(win), {theme: "dark", document: source});
+  assert.deepEqual(source.documentElement.dataset, {});
+  win.opener.location.origin = "https://other-host"; assert.equal(inheritedTheme(win), null);
+  Object.defineProperty(win.opener, "location", {get() {throw new Error("Cross-origin access");}});
+  assert.equal(inheritedTheme(win), null);
+});
+
+test("direct-open pages follow system appearance and remove listeners on cleanup", () => {
+  const listeners = new Map(); const events = new Map();
+  const media = {matches: false, addEventListener(name, callback) {listeners.set(name, callback);}, removeEventListener(name) {listeners.delete(name);}};
+  const doc = {documentElement: {dataset: {}}};
+  const win = {location: {origin: "http://fixture"}, opener: null, matchMedia: () => media,
+    addEventListener(name, callback) {events.set(name, callback);}, removeEventListener(name) {events.delete(name);}};
+  win.parent = win;
+  const cleanup = installTheme(doc, win); assert.equal(doc.documentElement.dataset.theme, "light");
+  media.matches = true; listeners.get("change")(); assert.equal(doc.documentElement.dataset.theme, "dark");
+  cleanup(); assert.equal(listeners.size, 0); assert.equal(events.size, 0);
+});
+
+test("vendored presentation libraries match their pinned distribution hashes and carry licenses", () => {
+  const manifest = JSON.parse(asset("vendor-manifest.json"));
+  assert.deepEqual(manifest.map(item => item.package).sort(), ["dompurify", "marked"]);
+  for (const item of manifest) {
+    assert.equal(createHash("sha256").update(asset(item.asset)).digest("hex"), item.sha256);
+    assert.ok(asset(item.license).includes("Copyright") || asset(item.license).includes("Apache License"));
+  }
+});
+
+
+test("native browser scope respects first diagnostics value and leaves other routes alone", () => {
+  assert.equal(nativeSeerScope("/organizations/team/issues/71/autofix/"), true);
+  assert.equal(nativeSeerScope("/organizations/team/issues/71/", "?stoopwatchDiagnostics=1&stoopwatchDiagnostics=0"), false);
+  assert.equal(nativeSeerScope("/organizations/team/issues/71/", "?stoopwatchDiagnostics=&stoopwatchDiagnostics=1"), true);
+  assert.equal(nativeSeerScope("/settings/team/seer/"), false);
+});
+
+test("scope navigation refreshes programmatic route changes and shim-owned destinations", () => {
+  const events = new Map(); let reloads = 0;
+  const doc = {addEventListener(name, fn) {events.set(name, fn);}, removeEventListener(name) {events.delete(name);}};
+  const win = {__initialData: {isAuthenticated: true, sentryMode: "SELF_HOSTED", stoopwatch: {nativeSeerScope: true}},
+    location: {pathname: "/organizations/team/issues/71/", search: "", reload() {reloads++;}},
+    addEventListener(name, fn) {events.set(name, fn);}, removeEventListener(name) {events.delete(name);}};
+  const cleanup = installScopeNavigation(doc, win);
+  assert.equal(cleanup.check(), false);
+  win.location.pathname = "/organizations/team/issues/";
+  assert.equal(cleanup.check(), true); assert.equal(reloads, 1);
+  win.location.pathname = "/organizations/team/seer/automations/new/";
+  assert.equal(cleanup.check(), true); assert.equal(reloads, 2);
+  cleanup(); assert.equal(events.size, 0);
+});
+
+test("anonymous and pending native setup documents do not enter scope-reload loops", () => {
+  for (const config of [
+    {sentryMode: "SELF_HOSTED", isAuthenticated: false},
+    {sentryMode: "SELF_HOSTED", isAuthenticated: true, user: {isSuperuser: true}, needsUpgrade: true},
+    {sentryMode: "SELF_HOSTED", isAuthenticated: true, user: {isSuperuser: true}, shouldShowBeaconConsentPrompt: true},
+  ]) assert.equal(installScopeNavigation({}, {__initialData: config}).check, undefined);
 });

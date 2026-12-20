@@ -59,8 +59,8 @@
     }
   ],
   "native_integration": {
-    "backend_version": "0.4.0a1",
-    "shim_version": "0.4.0a1",
+    "backend_version": "0.5.0a1",
+    "shim_version": "0.5.0a1",
     "store_schema_version": 2,
     "configuration_schema_version": 2,
     "sentry_core_modifications": false,
@@ -76,6 +76,7 @@
       "Seer RPC completion callbacks",
       "SCM RPC and Git"
     ],
-    "ui": "Shim-owned issue toolbar launcher and Hunch popup; stock frontend assets remain unchanged"
+    "ui": "Native issue Autofix React tab plus native Seer navigation into an owned Hunch hub; scoped browser capability via configured Django backend, unchanged stock assets",
+    "template_backend": "stoopwatch_sentry.template_backend.StoopwatchDjangoTemplates"
   }
 }

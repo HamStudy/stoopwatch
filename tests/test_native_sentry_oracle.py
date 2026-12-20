@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -58,13 +58,30 @@ def native(monkeypatch):
     select("autofix/steps.py", "AutofixStep", values)
     # The source enum's operation lookup is used by the billing boundary.
     values["SeerOperation"] = SimpleNamespace(AUTOFIX_ROOT_CAUSE="root_cause", AUTOFIX_SOLUTION="solution")
+    from rest_framework import serializers
+
+    utils = ModuleType("sentry.utils")
+    utils.metrics = values["metrics"]
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    path = Path(SOURCE) / "src/sentry/api/serializers/rest_framework/base.py"
+    spec = importlib.util.spec_from_file_location("stoopwatch_native_serializer_oracle", path)
+    base = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, base)
+    spec.loader.exec_module(base)
+    values.update(serializers=serializers, CamelSnakeSerializer=base.CamelSnakeSerializer,
+                  USER_CONTEXT_MAX_LENGTH=10000)
+    serializer = select("endpoints/group_ai_autofix.py", "ExplorerAutofixRequestSerializer", values)
+    endpoint = ModuleType("sentry.seer.endpoints.group_ai_autofix")
+    endpoint.ExplorerAutofixRequestSerializer = serializer
+    monkeypatch.setitem(sys.modules, endpoint.__name__, endpoint)
+
     hook = ModuleType("sentry.seer.autofix.on_completion_hook")
     hook.AutofixOnCompletionHook = object
     monkeypatch.setitem(sys.modules, hook.__name__, hook)
     return values
 
 
-def state_fixture(stage):
+def state_fixture(stage, stopping_point=None):
     report = {"summary": "Observed symptom", "diagnosis": "Supported diagnosis",
               "reproduction_steps": ["Reproduction"], "proposed_fix": ["Proposed change"]}
     run = {"id": 7, "scope": {"organization_id": 41, "project_id": 59, "group_id": 71},
@@ -74,17 +91,17 @@ def state_fixture(stage):
     if stage == "refine":
         run["artifacts"][stage] = run["artifacts"]["investigate"]
     principal = Principal(actor=Actor(type="user", id=73), organization_id=41, project_id=59)
-    return project_state(run, principal, can_write=True)
+    return project_state({**run, "native_stopping_point": stopping_point}, principal, can_write=True)
 
 
-@pytest.mark.parametrize("stage", ["investigate", "refine"])
-def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monkeypatch, stage):
+@pytest.mark.parametrize("stage,stopping_point", [("investigate", None), ("refine", None), ("investigate", "solution")])
+def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monkeypatch, stage, stopping_point):
     path = Path(SOURCE) / "src/sentry/seer/agent/client_models.py"
     spec = importlib.util.spec_from_file_location("stoopwatch_native_state_oracle", path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    state = module.SeerRunState(**state_fixture(stage))
+    state = module.SeerRunState(**state_fixture(stage, stopping_point))
     serialized = state.model_dump()
     assert "metadata" not in serialized
     assert serialized["blocks"][-1]["artifacts"][0]["key"] == "hunch"
@@ -96,6 +113,7 @@ def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monk
     continuation = select("autofix/on_completion_hook.py", "AutofixOnCompletionHook", native, member="_maybe_continue_pipeline")
     forbidden = Mock(side_effect=AssertionError("Hunch must not automatically dispatch further work"))
     cls = SimpleNamespace(_get_handoff_config_if_applicable=forbidden, _get_next_step=forbidden, _push_changes=forbidden)
+    assert native["get_current_step"](state)[0].value == (stopping_point or ("root_cause" if stage == "investigate" else "solution"))
     continuation(cls, SimpleNamespace(id=41), 7, state, SimpleNamespace(id=71))
     forbidden.assert_not_called()
 
@@ -151,8 +169,13 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
         wires.append(json.loads(json.dumps(body)))
         return SimpleNamespace(status=200)
     install("sentry.auth.principal", acting_user_id=lambda _: 73)
+    state_data = state_fixture("investigate")
+    state = SimpleNamespace(status=state_data["status"], blocks=[SimpleNamespace(
+        message=SimpleNamespace(**block["message"]), artifacts=[SimpleNamespace(**artifact) for artifact in block["artifacts"]])
+        for block in state_data["blocks"]])
+    fetch = Mock(return_value=state)
     install("sentry.seer.agent.client_utils", enqueue_seer_run=enqueue, get_proxy_headers=lambda: None,
-            make_feature_run_request=continue_request)
+            make_feature_run_request=continue_request, fetch_run_status=fetch)
     install("sentry.seer.agent.on_completion_hook", extract_hook_definition=lambda *_a, **_k:
             HookModel(module_path=HOOK, call_on_failure=True))
     install("sentry.seer.autofix.feature.models", **{name: native[name] for name in
@@ -166,9 +189,9 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     group = SimpleNamespace(id=71, project_id=59, project=SimpleNamespace(id=59), organization=SimpleNamespace(id=41),
                             qualified_short_id="TEST-1", title="Example", culprit="example")
     request = SimpleNamespace(user=SimpleNamespace(id=73))
-    result, status = dispatch(request, group, command_body({"step": "root_cause"}))
+    result, status = dispatch(request, group, command_body({"step": "root_cause", "referrer": "api.web"}))
     assert status == 202 and result["sentry_run_id"] == str(run.uuid)
-    assert create_run.call_args.kwargs["referrer"] == "stoopwatch"
+    assert create_run.call_args.kwargs["referrer"] == "api.web"
     assert mirrors[0]["source"] == "autofix" and mirrors[0]["group"] is group
     assert mirrors[0]["extras"]["stopping_point"] == "root_cause"
     assert wires[0]["agent_run_options"]["enable_coding"] is False
@@ -186,6 +209,20 @@ def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(na
     assert wire.payload.step == wire.payload.stopping_point == "solution"
     assert wire.payload.existing_run_id == 7 and wire.payload.user_context == "Consider tests"
     run.update.assert_called_once()
+    fetch.assert_not_called()
+    # Ordinary native browser continuations have no Hunch-specific fields.
+    for body in ({"step": "solution", "run_id": 7, "referrer": "api.web"},
+                 {"step": "root_cause", "sentry_run_id": str(run.uuid), "insert_index": 0,
+                  "user_context": "Check the newly observed evidence", "referrer": "api.web"}):
+        result, status = dispatch(request, group, command_body(body))
+        assert status == 202 and result["sentry_run_id"] == str(run.uuid)
+        wire = FeatureRequest.model_validate(wires[-1])
+        assert wire.ref == run.uuid and wire.payload.existing_run_id == 7
+        assert wire.payload.hunch_request_id is not None and wire.payload.hunch_expected_revision == 4
+        assert wire.payload.step == body["step"] and wire.payload.insert_index is None
+    fetch.assert_called_with(7, group.organization, viewer_context={"organization_id": 41, "user_id": 73})
+    assert len(mirrors) == 1
+
 
 
 @pytest.mark.parametrize("response_status", [200, 401, 403, 404, 503])
@@ -220,7 +257,7 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
         module.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
     request, group = SimpleNamespace(user=object()), SimpleNamespace(id=71, project_id=59, organization=SimpleNamespace(id=41))
-    if response_status in {401, 403, 503}:
+    if response_status in {401, 403, 404, 503}:
         with pytest.raises(APIException) as caught:
             read(request, group)
         assert caught.value.status_code == (502 if response_status == 503 else response_status)
@@ -229,17 +266,10 @@ def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(nativ
         return
     result = read(request, group)
     assert result["autofix"]["sentry_run_id"] == str(run.uuid)
-    if response_status == 404:
-        assert result["autofix"]["stoopwatch"]["mirror_unavailable"] is True
-        assert result["autofix"]["stoopwatch"]["mirror_failed"] is False
-        assert result["autofix"]["blocks"] == []
-        assert "Start a new investigation" in result["autofix"]["stoopwatch"]["message"]
-        return
     assert result["autofix"]["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
     assert calls == [({"run_id": 7, "organization_id": 41},
                       {"viewer_context": {"organization_id": 41, "user_id": 73}})]
-    assert query.filter.call_args.kwargs == {"run__organization_id": 41, "run__referrer": "stoopwatch",
-                                           "source": "autofix", "group_id": 71, "project_id": 59}
+    assert query.filter.call_args.kwargs == {"run__organization_id": 41, "source": "autofix", "group_id": 71, "project_id": 59}
 
 
 def test_shim_keeps_stock_analysis_write_scopes_without_hosted_product_permission(native):
@@ -253,7 +283,9 @@ def test_shim_keeps_stock_analysis_write_scopes_without_hosted_product_permissio
     assert not issubclass(shim_permission, native["GroupAiPermission"])
 
 
-@pytest.mark.parametrize("suffix,method", [("autofix/setup/", "GET"), ("stoopwatch/bridge/", "POST"), ("stoopwatch/cancel/", "POST")])
+@pytest.mark.parametrize("suffix,method", [("issues/12/autofix/setup/", "GET"), ("issues/12/stoopwatch/bridge/", "POST"),
+    ("issues/12/stoopwatch/cancel/", "POST"), ("seer/explorer-chat/", "POST"), ("seer/explorer-chat/7/", "GET"),
+    ("seer/explorer-update/7/", "POST"), ("seer/runs/", "GET"), ("seer/setup-check/", "GET"), ("seer/onboarding-check/", "GET")])
 def test_native_scope_audit_accepts_visibility_query_without_widening_read_admission(monkeypatch, suffix, method):
     from django.test import override_settings
     from django.urls import resolve
@@ -268,7 +300,7 @@ def test_native_scope_audit_accepts_visibility_query_without_widening_read_admis
     spec.loader.exec_module(audit)
     capture = Mock()
     monkeypatch.setattr(audit, "capture_message", capture)
-    route = resolve(f"/api/0/organizations/4512603652161536/issues/12/{suffix}", urlconf=test_shim)
+    route = resolve(f"/api/0/organizations/4512603652161536/{suffix}", urlconf=test_shim)
     permissions = route.func.cls.permission_classes
     assert "seer:write" not in permissions[0].scope_map[method]
     with override_settings(SENTRY_SCOPE_HIERARCHY_MAPPING={}):
@@ -280,3 +312,246 @@ def test_native_scope_audit_accepts_visibility_query_without_widening_read_admis
         with audit.bind_endpoint_scope_declaration(endpoint="fixture", method=method, permission_classes=permissions):
             audit.check_scope_declaration("seer:write")
         capture.assert_not_called()
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"step": "root_cause", "referrer": "api.web"}, {"step": "root_cause", "referrer": "api.web"}),
+    ({"step": "solution", "run_id": 7, "referrer": "api.web"},
+     {"step": "solution", "run_id": 7, "referrer": "api.web"}),
+    ({"step": "root_cause", "run_id": 7, "insert_index": 0, "user_context": "Check the resolver", "referrer": "api.web"},
+     {"step": "root_cause", "run_id": 7, "insert_index": 0, "user_context": "Check the resolver", "referrer": "api.web"}),
+    ({"step": "root_cause", "stopping_point": "root_cause", "referrer": "api.web"},
+     {"step": "root_cause", "stopping_point": "root_cause", "referrer": "api.web"}),
+    ({"step": "solution", "stopping_point": "solution", "referrer": "api.web"},
+     {"step": "root_cause", "stopping_point": "solution", "referrer": "api.web"}),
+    ({"step": "solution", "runId": "7", "userContext": "  Preserve guidance  ", "referrer": "api.web"},
+     {"step": "solution", "run_id": 7, "user_context": "  Preserve guidance  ", "referrer": "api.web"}),
+])
+def test_actual_native_serializer_accepts_stock_browser_requests(native, body, expected):
+    client, csrf = test_shim.browser()
+    response = client.post(test_shim.PAGE.removesuffix("setup/"), json.dumps(body), content_type="application/json",
+                           HTTP_X_CSRFTOKEN=csrf)
+    assert response.status_code == 202, response.content
+    assert test_shim.host.calls[-1] == ("native_dispatch", 12, expected)
+
+
+def test_native_uuid_precedence_and_extension_validation(native):
+    from rest_framework.exceptions import APIException
+    from stoopwatch_sentry.native_dispatch import command_body
+
+    run_uuid, request_uuid = str(uuid4()), str(uuid4())
+    result = command_body({"step": "solution", "run_id": 99, "sentry_run_id": run_uuid,
+                           "hunch_request_id": request_uuid, "hunch_expected_revision": 2})
+    assert result == {"step": "solution", "sentry_run_id": run_uuid,
+                      "hunch_request_id": request_uuid, "hunch_expected_revision": 2}
+    for value in [
+        {"step": []}, {"step": "code_changes"}, {"stopping_point": "open_pr"}, {"step": "solution"},
+        {"run_id": -1}, {"run_id": 7, "insert_index": -1}, {"run_id": 7, "hunch_request_id": "bad"},
+        {"run_id": 7, "hunch_request_id": request_uuid},
+        {"run_id": 7, "hunch_request_id": request_uuid, "hunch_expected_revision": True},
+        {"hunch_request_id": request_uuid, "hunch_expected_revision": 0},
+        {"user_context": {"private": "value"}},
+    ]:
+        with pytest.raises(APIException) as caught:
+            command_body(value)
+        assert caught.value.status_code == 400
+    assert command_body({"referrer": "api.web", "enable_coding": True}) == {"step": "root_cause", "referrer": "api.web"}
+    long_guidance = "Context without an application-imposed character cutoff. " * 1000
+    assert command_body({"user_context": long_guidance})["user_context"] == long_guidance
+
+
+def test_plain_native_continuation_uses_revision_identity_and_checks_actual_blocks(native, monkeypatch):
+    from rest_framework.exceptions import ParseError, PermissionDenied
+    from rest_framework.response import Response
+    from stoopwatch_sentry.native_dispatch import command_body, continuation_command
+
+    path = Path(SOURCE) / "src/sentry/seer/agent/client_models.py"
+    spec = importlib.util.spec_from_file_location("stoopwatch_native_continue_oracle", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    state = module.SeerRunState(**state_fixture("refine"))
+    run = SimpleNamespace(uuid=uuid4(), seer_run_state_id=7)
+    command = command_body({"step": "solution", "sentry_run_id": str(run.uuid), "referrer": "api.web"})
+    result = continuation_command(command, run, state, 73)
+    assert result["hunch_expected_revision"] == 4
+    assert UUID(result["hunch_request_id"]).version == 5
+    assert continuation_command(command, run, state, 73) == result
+    changed = continuation_command({**command, "user_context": "Additional evidence"}, run, state, 73)
+    assert changed["hunch_request_id"] != result["hunch_request_id"]
+    retry = continuation_command(command_body({"step": "root_cause", "run_id": 7, "insert_index": 0,
+                                               "referrer": "api.web"}), run, state, 73)
+    assert retry["step"] == "root_cause" and retry["hunch_expected_revision"] == 4
+    with pytest.raises(ParseError, match="selected block"):
+        continuation_command({**command, "insert_index": 0}, run, state, 73)
+    with pytest.raises(ParseError, match="selected block"):
+        continuation_command({**command, "insert_index": 99}, run, state, 73)
+    with pytest.raises(PermissionDenied):
+        continuation_command(command, run, state, 74)
+    state.status = "processing"
+    blocked = continuation_command(command, run, state, 73)
+    assert isinstance(blocked, Response) and blocked.status_code == 409
+    assert blocked.data["code"] == "run_in_flight" and blocked.data["sentry_run_id"] == str(run.uuid)
+    # Explicit identity remains replayable even after its original acceptance.
+    assert continuation_command(result, run, state, 73) == result
+
+
+@pytest.fixture
+def explorer(native, monkeypatch):
+    from rest_framework.response import Response
+
+    native["_CODE_MODE_VALUES"] = frozenset({"off", "only"})
+    for name in ("CodeModeField", "PageLocationSerializer", "SeerAgentChatSerializer"):
+        select("endpoints/organization_seer_agent_chat.py", name, native)
+    chat = ModuleType("sentry.seer.endpoints.organization_seer_agent_chat")
+    chat.SeerAgentChatSerializer = native["SeerAgentChatSerializer"]
+    monkeypatch.setitem(sys.modules, chat.__name__, chat)
+    path = Path(SOURCE) / "src/sentry/seer/agent/client_models.py"
+    spec = importlib.util.spec_from_file_location("stoopwatch_native_explorer_state_oracle", path)
+    models = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, models)
+    spec.loader.exec_module(models)
+    test_shim.host.reset()
+    group = test_shim.host.group
+    group.organization = SimpleNamespace(id=4512603652161536)
+    run = SimpleNamespace(uuid=uuid4(), seer_run_state_id=7, user_id=7)
+    mirror = SimpleNamespace(run=run, group=group)
+    query = Mock()
+    query.filter.return_value = query.select_related.return_value = query
+    query.first.return_value = mirror
+    state = models.SeerRunState(**state_fixture("investigate"))
+    state.blocks[-1].artifacts[0].data["owner_user_id"] = 7
+    fetch = Mock(return_value=state)
+    resolve = Mock(return_value=SimpleNamespace(seer_run_state_id=7, uuid=str(run.uuid)))
+    class Group:
+        DoesNotExist = type("DoesNotExist", (Exception,), {})
+        objects = Mock()
+    def get_group(**fields):
+        if fields != {"id": 12, "project__organization_id": 4512603652161536}:
+            raise Group.DoesNotExist()
+        return group
+    Group.objects.select_related.return_value.get.side_effect = get_group
+    for name, values in {
+        "sentry.auth.principal": {"acting_user_id": lambda user: user.id},
+        "sentry.models.group": {"Group": Group},
+        "sentry.seer.models.run": {"SeerAgentRun": SimpleNamespace(objects=query)},
+        "sentry.seer.endpoints.utils": {"resolve_seer_run": resolve},
+        "sentry.seer.agent.client_utils": {"fetch_run_status": fetch},
+    }.items():
+        module = ModuleType(name)
+        module.__dict__.update(values)
+        monkeypatch.setitem(sys.modules, name, module)
+    client, csrf = test_shim.browser()
+    test_shim.host.backend = {"run_id": 7, "sentry_run_id": str(run.uuid)}
+    prefix = "/api/0/organizations/4512603652161536/seer/"
+    def post(path, value, token=csrf):
+        return client.post(prefix+path, json.dumps(value), content_type="application/json", HTTP_X_CSRFTOKEN=token)
+    return SimpleNamespace(client=client, post=post, prefix=prefix, run=run, group=group,
+                           mirror=mirror, state=state, fetch=fetch, resolve=resolve, query=query, Response=Response)
+
+
+def test_native_explorer_browser_messages_use_issue_scope_current_revision_and_actual_serializer(explorer):
+    payload = {"query": "Explain the failing request", "insert_index": 0,
+        "page_location": {"name": "/organizations/:orgSlug/issues/:groupId/", "params": {"groupId": "12"},
+                          "query": {}, "url": "/organizations/test/issues/12/"},
+        "on_page_context": '{"nodes":[]}', "page_name": "/issues/:groupId/",
+        "sent_at": ["2026-12-19T00:00:00Z"], "override_bash_mode_enabled": False,
+        "override_code_mode_enable": "only"}
+    assert explorer.post("explorer-chat/", payload, token="").status_code == 403
+    response = explorer.post("explorer-chat/", payload)
+    assert response.status_code == 202 and response.json()["sentry_run_id"] == str(explorer.run.uuid)
+    operation, issue_id, command = test_shim.host.calls[-1]
+    assert operation == "native_dispatch" and issue_id == 12
+    assert command["step"] == "root_cause" and command["stopping_point"] == "solution"
+    assert "Explain the failing request" in command["user_context"]
+    assert "verify against current issue evidence" in command["user_context"]
+    assert not command.get("enable_coding")
+    path = f"explorer-chat/{explorer.run.uuid}/"
+    assert explorer.client.get(explorer.prefix+path).json()["session"]["blocks"][-1]["artifacts"][0]["key"] == "hunch"
+    response = explorer.post(path, {**payload, "insert_index": len(explorer.state.blocks)})
+    assert response.status_code == 202
+    command = test_shim.host.calls[-1][2]
+    assert command["step"] == "solution" and command["hunch_expected_revision"] == 4
+    assert UUID(command["hunch_request_id"])
+    assert explorer.post(path, {**payload, "insert_index": 0}).status_code == 202
+    assert test_shim.host.calls[-1][2]["step"] == "root_cause"
+    explorer.resolve.assert_called_with(str(explorer.run.uuid), explorer.group.organization, for_continue=True, user_id=7)
+    assert explorer.query.filter.call_args.kwargs == {"run__organization_id": 4512603652161536,
+        "group__project__organization_id": 4512603652161536, "source": "autofix", "run__uuid": explorer.run.uuid}
+
+
+def test_native_explorer_rejects_unscoped_work_and_enforces_live_project_access(explorer):
+    assert explorer.post("explorer-chat/", {"query": "Investigate"}).status_code == 400
+    assert explorer.post("explorer-chat/", {"query": "Investigate", "page_location": {"params": {"groupId": "99"}}}).status_code == 404
+    assert explorer.post("explorer-chat/", {"query": "Investigate", "override_bash_mode_enabled": True}).status_code == 400
+    path = f"explorer-chat/{explorer.run.uuid}/"
+    test_shim.host.run_write = False
+    assert explorer.post(path, {"query": "Follow up"}).status_code == 403
+    explorer.fetch.assert_not_called()
+    test_shim.host.read = False
+    assert explorer.client.get(explorer.prefix+path).status_code == 403
+    explorer.fetch.assert_not_called()
+    test_shim.host.read = test_shim.host.run_write = True
+    explorer.resolve.return_value = explorer.Response({"session": {"status": "processing"}})
+    assert explorer.client.get(explorer.prefix+path).json() == {"session": {"status": "processing"}}
+    explorer.fetch.assert_not_called()
+
+
+def test_native_explorer_interrupt_binds_cancellation_to_owner_and_current_revision(explorer):
+    path = f"explorer-update/{explorer.run.uuid}/"
+    explorer.state.status = "processing"
+    response = explorer.post(path, {"payload": {"type": "interrupt"}})
+    assert response.status_code == 202 and response.json()["run_id"] == 7
+    operation, cancellation = test_shim.host.calls[-1]
+    assert operation == "update" and cancellation["project_id"] == 4 and cancellation["group_id"] == 12
+    assert cancellation["payload"]["type"] == "stop" and cancellation["payload"]["expected_revision"] == 4
+    first_request_id = cancellation["payload"]["request_id"]
+    assert explorer.post(path, {"payload": {"type": "interrupt"}}).status_code == 202
+    assert test_shim.host.calls[-1][1]["payload"]["request_id"] == first_request_id
+    explorer.state.blocks[-1].artifacts[0].data["owner_user_id"] = 8
+    assert explorer.post(path, {"payload": {"type": "interrupt"}}).status_code == 403
+    assert explorer.post(path, {"payload": {"type": "create_pr"}}).status_code == 400
+
+
+
+@pytest.mark.parametrize("type_filter", ["explorer", "feature_run", "literal-title"])
+def test_native_run_list_reuses_search_filters_and_preserves_scope_and_true_run_type(native, monkeypatch, type_filter):
+    from django.db.models import Q
+    from stoopwatch_sentry.native_explorer import runs_query
+
+    native.update(NamedTuple=NamedTuple, Q=Q, _SEER_RUN_TYPES=frozenset({"explorer", "feature_run"}),
+                  ParenExpression=type("Paren", (), {}), AggregateFilter=type("Aggregate", (), {}),
+                  _ID_FIELDS={"project": "agent__project_id", "group": "agent__group_id"}, FIELD_MAPPINGS={"source": "agent__source"})
+    for name in ("SearchKey", "SearchValue", "SearchFilter"):
+        select("../api/event_search.py", name, native)
+    select("runs_search.py", "_validate_type", native)
+    apply = select("runs_search.py", "apply_filters", native)
+    key, value, token = (native[name] for name in ("SearchKey", "SearchValue", "SearchFilter"))
+    filters = [token(key("mine"), "=", value(True, use_raw_value=True)),
+               token(key("agent"), "=", value(True, use_raw_value=True)),
+               token(key("text" if type_filter == "literal-title" else "type"), "=",
+                     value("type:explorer" if type_filter == "literal-title" else type_filter, use_raw_value=True))]
+    parser = Mock(return_value=filters)
+    queryset = Mock()
+    queryset.filter.return_value = queryset.distinct.return_value = queryset
+    model = SimpleNamespace(objects=SimpleNamespace(filter=Mock(return_value=queryset)))
+    for name, values in {
+        "sentry.api.event_search": {"SearchFilter": native["SearchFilter"], "parse_search_query": parser},
+        "sentry.seer.runs_search": {"apply_filters": apply, "search_config": object()},
+        "sentry.seer.models.run": {"SeerRun": model},
+    }.items():
+        module = ModuleType(name)
+        module.__dict__.update(values)
+        monkeypatch.setitem(sys.modules, name, module)
+    organization = SimpleNamespace(id=41)
+    assert runs_query("native search input", organization, 73, [59]) is queryset
+    model.objects.filter.assert_called_once_with(organization=organization, agent__source="autofix",
+                                               agent__project_id__in=[59], agent__group__isnull=False)
+    calls = queryset.filter.call_args_list
+    assert calls[0].kwargs == {"user_id": 73} and calls[1].kwargs == {"agent__isnull": False}
+    if type_filter == "explorer":
+        assert len(calls) == 2
+    elif type_filter == "feature_run":
+        assert calls[2].args == (Q(type__in=["feature_run"]),)
+    else:
+        assert calls[2].kwargs == {"agent__title__icontains": "type:explorer"}

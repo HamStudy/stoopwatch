@@ -43,6 +43,9 @@ assert.equal(hashes.digest("hex"), "e2c354be9dc81b2c196e5614346633cd50d966630ba3
 
 const requests = [];
 const unexpected = [];
+const nativeCommands = [];
+let runStarted = false, refined = false, configured = true;
+fixture.organization.features = ["autofix-page", "seer-added", "seer-primary-nav", "seer-automations", "scm-git-endpoint"];
 let origin;
 const settingsPath = "/stoopwatch/41/projects/4/settings/";
 const markdown = "# Hunch browser fixture\n\nSynthetic evidence and proposed fix.\n";
@@ -57,10 +60,15 @@ function renderOwned(name, values) {
   assert.ok(!html.includes("@@"), `Missing ${name} fixture placeholder`);
   return html;
 }
-function bootstrap() {
+function bootstrap(location = "/") {
+  const target = new URL(location, origin), pathname = target.pathname;
   const config = jsonCopy(fixture.config);
   config.urlPrefix = origin;
   config.links = {sentryUrl: origin};
+  if (target.searchParams.get("stoopwatchDiagnostics") !== "1" && /^\/organizations\/[^/]+\/(?:issues\/[0-9]+(?:\/.*)?|seer(?:\/.*)?)$/.test(pathname)) {
+    config.isSelfHosted = false;
+    config.stoopwatch = {provider: "hunch", actualIsSelfHosted: true, nativeSeerScope: true};
+  }
   return config;
 }
 function issue(id = "71") {
@@ -92,13 +100,13 @@ const server = createServer((request, response) => {
   if (route.startsWith("/stoopwatch/assets/")) return serve(shim, route.slice("/stoopwatch/assets/".length));
   if (route.startsWith("/api/")) {
     requests.push(route);
-    if (route === "/api/client-config/") return send(bootstrap());
+    if (route === "/api/client-config/") return send(bootstrap(request.headers.referer || origin));
     if (route === "/api/0/organizations/fixture-org/") return send({...fixture.organization, links: {organizationUrl: origin, regionUrl: origin}});
     if (route === "/api/0/organizations/") return send([{...fixture.organization, links: {organizationUrl: origin, regionUrl: origin}}]);
-    if (route === "/api/0/organizations/fixture-org/projects/") return send([fixture.project]);
+    if (["/api/0/organizations/fixture-org/projects/", "/api/0/organizations/41/projects/"].includes(route)) return send([fixture.project]);
     if (route === "/api/0/projects/fixture-org/fixture-project/") return send(fixture.project);
     if (/\/organizations\/fixture-org\/issues\/[0-9]+\/$/.test(route)) return send(issue(route.split("/").at(-2)));
-    if (route === "/api/0/organizations/fixture-org/issues/") return send([issue(), issue("72")]);
+    if (["/api/0/organizations/fixture-org/issues/", "/api/0/organizations/41/issues/"].includes(route)) return send([issue(), issue("72")]);
     if (route.endsWith("/owners/")) return send({owners: [], rules: []});
     if (route.endsWith("/actionable-items/")) return send({errors: []});
     if (route.endsWith("/pull-requests/")) return send({pullRequests: [], latestOpenPr: null});
@@ -111,11 +119,38 @@ const server = createServer((request, response) => {
       assert.equal(request.headers["x-csrftoken"], "fixture-csrf");
       return send(markdown, "text/markdown; charset=utf-8");
     }
-    if (route.endsWith("/autofix/")) return send({autofix: {run_id: 19, sentry_run_id: "fixture-run-19",
-      blocks: [{artifacts: [{key: "hunch", data: hunchArtifact}]}]}});
+    if (route.endsWith("/autofix/")) {
+      if (request.method === "POST") {
+        let raw = "";
+        request.on("data", part => raw += part);
+        request.on("end", () => { const body = JSON.parse(raw); nativeCommands.push(body);
+          runStarted = true; refined = body.step === "solution";
+          send({run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55"}); });
+        return;
+      }
+      if (!runStarted) return send({autofix: null});
+      const blocks = [{id: "root", timestamp: "2026-12-19T12:00:00Z", loading: false,
+        message: {role: "assistant", content: "Hunch diagnosis", metadata: {step: "root_cause"}},
+        artifacts: [{key: "root_cause", reason: "Hunch investigation", data: {
+          one_line_description: "Synthetic evidence and proposed fix.", five_whys: [],
+          cause: "The fixture deliberately supplies no production data.", reproduction_steps: []}}]}];
+      if (refined) blocks.push({id: "plan", timestamp: "2026-12-19T12:00:00Z", loading: false,
+        message: {role: "assistant", content: "Hunch proposed fix", metadata: {step: "solution"}},
+        artifacts: [{key: "solution", reason: "Hunch proposed fix", data: {one_line_summary: "Proposed correction", steps: [{title: "Step 1", description: "Check the failure condition."}]}}]});
+      blocks.push({id: "status", timestamp: "2026-12-19T12:00:00Z", loading: false,
+        message: {role: "assistant", content: "Hunch brief is ready", metadata: {step: refined ? "solution" : "root_cause"}},
+        artifacts: [{key: "hunch", data: hunchArtifact}]});
+      return send({autofix: {run_id: 19, sentry_run_id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55",
+        status: "completed", updated_at: "2026-12-19T12:00:00Z", owner_user_id: 7, repo_pr_states: {}, blocks}});
+    }
     if (route.endsWith("/autofix/setup/")) return send({integration: {ok: true}, billing: {hasAutofixQuota: true},
-      setupAcknowledgement: {orgHasAcknowledged: true, userHasAcknowledged: true}, autofixEnabled: false,
-      stoopwatch: {ready: true, can_write: true, problems: [], settings_url: settingsPath}});
+      setupAcknowledgement: {orgHasAcknowledged: true, userHasAcknowledged: true}, seerReposLinked: false,
+      stoopwatch: {ready: configured, can_write: true, problems: [], settings_url: settingsPath}});
+    if (route.endsWith("/seer/setup-check/")) return send({billing: {hasAutofixQuota: true, hasScannerQuota: false}, hasFreeAutofixAccess: true});
+    if (route.endsWith("/seer/onboarding-check/")) return send({isSeerConfigured: true, hasSupportedScmIntegration: false});
+    if (route.endsWith("/summarize/")) return send({headline: "", whatsWrong: null, possibleCause: null, trace: null});
+    if (route.endsWith("/internal/health/")) return send({problems: [{id: "fixture-health", message: "Fixture health alert remains visible", severity: "warning"}]});
+    if (route.endsWith("/seer/runs/")) return send([{id: "ef3ae76a-93e3-4f21-b12c-ec589c699d55", groupId: "71", projectId: "4", title: "Hunch fixture investigation"}]);
     if (route === "/api/fixture/settings/setup/") return send({providers: [], encryption_available: true,
       probe_defaults: {timeout_seconds: 60, max_iterations: 3}});
     if (route === "/api/fixture/settings/catalog/") return send({models: [], catalog_providers: [], available: true,
@@ -127,6 +162,11 @@ const server = createServer((request, response) => {
     // Ancillary stock UI list queries have no data in this local fixture.
     return send([]);
   }
+  if (route === "/stoopwatch/fixture-org/" || route === "/organizations/fixture-org/seer/automations/") return send(renderOwned("hub.html", {
+    ORGANIZATION: "fixture-org", ORGANIZATION_ID: "41", RUNS: "/api/0/organizations/41/seer/runs/",
+    ISSUES: "/api/0/organizations/41/issues/", PROJECTS: "/api/0/organizations/41/projects/",
+    CSRF: "fixture-csrf", NONCE: "fixture-csp",
+  }), "text/html");
   if (route === settingsPath) return send(renderOwned("settings.html", {
     API: "/api/fixture/settings/project/", PROFILES: "/api/fixture/settings/profiles/",
     SETUP: "/api/fixture/settings/setup/", CATALOG: "/api/fixture/settings/catalog/",
@@ -134,7 +174,7 @@ const server = createServer((request, response) => {
     REPOSITORIES: "/api/fixture/settings/repositories/", AVAILABLE_REPOSITORIES: "/api/fixture/settings/available/",
     PROJECT: "Fixture Project", ORGANIZATION: "Fixture Organization", CSRF: "fixture-csrf", NONCE: "fixture-csp",
   }), "text/html");
-  if (/^\/organizations\/fixture-org\/issues\/[0-9]+\/autofix\/$/.test(route)) {
+  if (/^\/stoopwatch\/fixture-org\/issues\/[0-9]+\/$/.test(route)) {
     return send(renderOwned("hunch.html", {
       API: "/api/0/organizations/fixture-org/issues/71/autofix/",
       EXTRAS: "/api/0/organizations/fixture-org/issues/71/stoopwatch/", CSRF: "fixture-csrf",
@@ -142,7 +182,7 @@ const server = createServer((request, response) => {
       ISSUE_URL: "/organizations/fixture-org/issues/71/",
     }), "text/html");
   }
-  const config = bootstrap();
+  const config = bootstrap(url.href);
   // Equivalent to the verified stock base-react.html/layout.html bootstrap:
   // unmodified app.js first, then the configured extension asset, then app root.
   return send(`<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/static/sentry/dist/entrypoints/sentry.css"><script nonce="fixture-csp">window.__initialData=${JSON.stringify(config)};window.__onSentryInit=[];</script><script data-entry="true" nonce="fixture-csp" src="/static/sentry/dist/entrypoints/app.js"></script><script nonce="fixture-csp" src="/stoopwatch/assets/launcher.js"></script></head><body><div id="blk_router"></div></body></html>`, "text/html");
@@ -161,6 +201,7 @@ try {
   const context = await browser.newContext({serviceWorkers: "block"});
   // Never contact Sentry, a model provider, or any external service from fixtures.
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+  context.setDefaultTimeout(15000);
   const page = await context.newPage();
   const errors = [];
   function observe(current) {
@@ -173,14 +214,24 @@ try {
   const launcher = page.getByRole("link", {name: "Open Hunch investigation"});
   await launcher.waitFor({state: "visible"});
   assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
-  assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), true);
-  assert.equal(new URL(await launcher.getAttribute("href"), origin).href, `${origin}/organizations/fixture-org/issues/71/autofix/`);
+  assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), false);
+  assert.equal(await page.evaluate(() => window.__initialData.sentryMode), "SELF_HOSTED");
+  assert.equal(new URL(await launcher.getAttribute("href"), origin).href, `${origin}/stoopwatch/fixture-org/issues/71/`);
   assert.equal(await page.getByRole("button", {name: "Resolve", exact: true}).count(), 1);
+  const nativeTab = page.getByRole("tab", {name: "Autofix", exact: true});
+  await nativeTab.first().click();
+  await page.getByRole("button", {name: "Start Analysis", exact: true}).click();
+  await page.getByText("Synthetic evidence and proposed fix.", {exact: true}).first().waitFor();
+  assert.equal(nativeCommands[0].step, "root_cause");
+  await page.getByRole("button", {name: "Yes, make a plan", exact: true}).click();
+  await page.getByText("Proposed correction", {exact: true}).first().waitFor();
+  assert.equal(nativeCommands.at(-1).step, "solution");
   const popupEvent = page.waitForEvent("popup");
-  await launcher.click();
+  await page.getByRole("button", {name: "Yes, write a code fix", exact: true}).click();
   const popup = await popupEvent;
   await popup.waitForLoadState();
-  assert.equal(popup.url(), `${origin}/organizations/fixture-org/issues/71/autofix/`);
+  assert.equal(popup.url(), `${origin}/stoopwatch/fixture-org/issues/71/?handoff=1`);
+  assert.equal(nativeCommands.length, 2, "The coding handoff must not submit a nonexistent code worker.");
   await popup.getByRole("heading", {name: "Latest findings"}).waitFor({state: "visible"});
   assert.match(await popup.title(), /^Hunch .* Stoopwatch$/);
   assert.equal(await popup.locator("#report").innerText().then(text => text.includes("Synthetic evidence and proposed fix.")), true);
@@ -202,35 +253,67 @@ try {
     await popup.screenshot({path: path.join(process.env.STOOPWATCH_BROWSER_OUTPUT, "hunch-from-stock-issue.png"), fullPage: true});
   }
   await popup.close();
-  assert.equal(new URL(page.url()).pathname, "/organizations/fixture-org/issues/71/", "Popup must keep issue context open.");
+  await page.getByText("Fixture health alert remains visible", {exact: true}).waitFor();
+  const hubEvent = page.waitForEvent("popup");
+  await page.getByRole("link", {name: "Seer", exact: true}).first().click();
+  const hub = await hubEvent;
+  await hub.getByRole("heading", {name: "Recent investigations"}).waitFor();
+  await hub.getByRole("link", {name: "Hunch fixture investigation", exact: true}).waitFor();
+  assert.equal(new URL(hub.url()).pathname, "/stoopwatch/fixture-org/");
+  assert.equal(await hub.locator("[data-collection=projects] a").first().getAttribute("href"), "/stoopwatch/41/projects/4/settings/");
+  if (process.env.STOOPWATCH_BROWSER_OUTPUT) await hub.screenshot({path: path.join(process.env.STOOPWATCH_BROWSER_OUTPUT, "hunch-native-seer-hub.png"), fullPage: true});
+  await hub.close();
+  assert.equal(new URL(page.url()).pathname, "/organizations/fixture-org/issues/71/autofix/", "Popup must keep native tab open.");
   // Click a real stock React Router breadcrumb, not a handcrafted history event.
   const issueList = page.getByRole("link", {name: "Issues", exact: true}).filter({hasNot: page.locator("svg")});
   await issueList.last().click();
   await page.waitForURL("**/organizations/fixture-org/issues/**");
   await page.waitForFunction(() => !/^\/organizations\/[^/]+\/issues\/[0-9]+\//.test(location.pathname));
   assert.equal(await page.locator("[data-stoopwatch-launcher]").count(), 0);
+  assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), true, "Leaving native AI scope restores ordinary self-hosted configuration.");
   const secondIssue = page.locator('a[href*="/issues/72/"]').first();
   await secondIssue.waitFor({state: "visible"});
   await secondIssue.click();
   await launcher.waitFor({state: "visible"});
   await page.waitForFunction(() => document.querySelector("[data-stoopwatch-launcher]")?.shadowRoot
-    ?.querySelector("a")?.getAttribute("href") === "/organizations/fixture-org/issues/72/autofix/");
+    ?.querySelector("a")?.getAttribute("href") === "/stoopwatch/fixture-org/issues/72/");
   assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
   await page.goBack();
   await page.waitForFunction(() => !document.querySelector("[data-stoopwatch-launcher]"));
   await page.goBack();
   await launcher.waitFor({state: "visible"});
   assert.equal(await page.locator('[role="banner"] [data-stoopwatch-launcher]').count(), 1);
-  assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), true);
+  assert.equal(await page.evaluate(() => window.__initialData.isSelfHosted), false);
+  assert.equal(await page.evaluate(() => window.__initialData.sentryMode), "SELF_HOSTED");
   const screenshots = process.env.STOOPWATCH_BROWSER_OUTPUT;
   if (screenshots) {
     mkdirSync(screenshots, {recursive: true});
     await page.screenshot({path: path.join(screenshots, "stock-sentry-hunch.png"), fullPage: true});
   }
+  const diagnostics = await context.newPage();
+  await diagnostics.goto(`${origin}/organizations/fixture-org/issues/71/?stoopwatchDiagnostics=1&stoopwatchDiagnostics=0`);
+  await diagnostics.getByText(/Self-hosted Sentry diagnostics. Select Unminify Code/).waitFor();
+  assert.equal(await diagnostics.evaluate(() => window.__initialData.isSelfHosted), true);
+  assert.equal(await diagnostics.getByRole("tab", {name: "Autofix", exact: true}).count(), 0);
+  await diagnostics.close();
+  configured = false; runStarted = false;
+  const unconfigured = await context.newPage();
+  await unconfigured.goto(`${origin}/organizations/fixture-org/issues/72/autofix/`);
+  await unconfigured.getByRole("link", {name: "Open Hunch settings", exact: true}).waitFor();
+  const configureEvent = unconfigured.waitForEvent("popup");
+  await unconfigured.getByRole("button", {name: "Start Analysis", exact: true}).click();
+  const configurePopup = await configureEvent;
+  await configurePopup.getByRole("heading", {name: "Give Hunch the right model."}).waitFor();
+  assert.equal(nativeCommands.length, 2, "An unconfigured native start must lead to setup, not dispatch a failing run.");
+  await configurePopup.close(); await unconfigured.close();
   assert.deepEqual(unexpected, [], "A stock or shim asset was missing.");
   assert.deepEqual(errors, [], "The stock browser page reported errors.");
   assert.ok(requests.includes("/api/0/organizations/fixture-org/issues/71/"));
-  console.log("PASS: pristine Sentry 26.11 issue action, real Hunch/settings popups, Markdown download, native SPA leave/switch/back, and truthful self-hosted bootstrap (synthetic API backend).");
+  console.log("PASS: pristine Sentry 26.11 native Autofix analysis/plan, native Seer hub, coding handoff, settings/unconfigured setup, health alerts, diagnostics, Markdown download and scoped navigation (synthetic APIs).");
+} catch (error) {
+  const current = browser?.contexts()?.[0]?.pages()?.[0];
+  if (current) { console.error("Browser body:", (await current.locator("body").innerText()).slice(0,12000)); console.error("Requests:", requests); }
+  throw error;
 } finally {
   await browser?.close();
   if (server.listening) await new Promise(resolve => server.close(resolve));
