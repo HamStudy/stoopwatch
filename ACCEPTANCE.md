@@ -50,6 +50,12 @@ Local validation on **2026-12-19** for **0.6.0a2**:
   release wheels built; final wheel installation, Ruff, whitespace and local
   documentation links passed.
 
+A subsequent compatibility-check fix reads Sentry's runtime `__version__`
+instead of its deliberately fixed `0.0.0` package metadata. **47 focused shim,
+deployment-check and installation tests passed, zero skipped**, including the
+pinned upstream version declarations. Ruff and the rebuilt shim wheel passed;
+the full suite above was not rerun for this isolated checker change.
+
 The stock-asset browser check now exercises the actual native Autofix tab, start
 and plan requests, native main Seer navigation, Hunch hub, code-action handoff,
 settings, full Markdown copy/download, scoped navigation and preserved self-hosted alerts.

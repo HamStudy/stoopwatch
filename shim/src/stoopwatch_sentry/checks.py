@@ -7,7 +7,6 @@ Neither check changes Sentry or claims an unknown release is compatible.
 
 import inspect
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version
 
 from django.conf import settings
 from django.core.checks import Error, Warning, register
@@ -73,8 +72,12 @@ def integration_checks(app_configs=None, **kwargs):
             messages.append(Error(f"Sentry's {name} response contract changed.", id="stoopwatch.E011",
                 hint=f"Required fields unavailable: {', '.join(sorted(missing))}. Validate the upgrade before deployment."))
     try:
-        installed = version("sentry")
-    except PackageNotFoundError:
+        # Sentry deliberately keeps package metadata at 0.0.0. Its runtime
+        # version is the release; get_version() also appends a build revision.
+        installed = getattr(import_module("sentry"), "__version__", None)
+    except ImportError:
+        installed = None
+    if not isinstance(installed, str) or not installed.strip():
         installed = "unknown"
     if installed != TESTED_SENTRY_VERSION:
         messages.append(Warning("This Sentry version has not passed Stoopwatch's compatibility suite.",

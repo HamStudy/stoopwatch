@@ -1,5 +1,10 @@
 """Deployment checks detect drift without mutating Sentry or touching its DB."""
 
+import ast
+import importlib.metadata
+import os
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,7 +15,7 @@ from stoopwatch_sentry import checks
 
 
 def contracts(monkeypatch, *, changed=None):
-    modules = {}
+    modules = {"sentry": {"__version__": checks.TESTED_SENTRY_VERSION}}
     for module, name, _, _ in checks.CALLS:
         modules.setdefault(module, {})[name] = lambda *args, **kwargs: None
     for module, name, fields in checks.MODEL_FIELDS:
@@ -20,7 +25,7 @@ def contracts(monkeypatch, *, changed=None):
     elif changed == "missing_field":
         del modules["sentry.seer.agent.client_models"]["SeerRunState"].model_fields["blocks"]
     monkeypatch.setattr(checks, "import_module", lambda name: SimpleNamespace(**modules[name]))
-    monkeypatch.setattr(checks, "version", lambda _: checks.TESTED_SENTRY_VERSION)
+    return modules
 
 
 CONFIG = {"STOOPWATCH_ENABLED": True, "ROOT_URLCONF": "stoopwatch_sentry.urls",
@@ -53,12 +58,53 @@ def test_missing_response_field_detected(monkeypatch):
 
 
 def test_unknown_version_warns_without_arbitrary_rejection(monkeypatch):
-    contracts(monkeypatch)
-    monkeypatch.setattr(checks, "version", lambda _: "27.1.0")
+    modules = contracts(monkeypatch)
+    modules["sentry"]["__version__"] = "27.1.0"
     with override_settings(**CONFIG):
         result = checks.integration_checks()
     assert len(result) == 1 and result[0].id == "stoopwatch.W001"
+    assert "installed: 27.1.0" in result[0].hint
     assert not result[0].is_serious()
+
+
+@pytest.mark.parametrize("runtime", [{}, {"__version__": None}, {"__version__": ""},
+                                     {"__version__": "  "}, {"__version__": 26}])
+def test_unavailable_runtime_version_warns_as_unknown(monkeypatch, runtime):
+    modules = contracts(monkeypatch)
+    modules["sentry"] = runtime
+    with override_settings(**CONFIG):
+        result = checks.integration_checks()
+    assert [message.id for message in result] == ["stoopwatch.W001"]
+    assert "installed: unknown" in result[0].hint
+
+
+def test_runtime_version_wins_over_placeholder_package_metadata(monkeypatch):
+    contracts(monkeypatch)
+    metadata_version = Mock(return_value="0.0.0")
+    monkeypatch.setattr(importlib.metadata, "version", metadata_version)
+    with override_settings(**CONFIG):
+        assert checks.integration_checks() == []
+    metadata_version.assert_not_called()
+
+
+@pytest.mark.skipif(not os.getenv("STOOPWATCH_SENTRY_SOURCE"), reason="Set STOOPWATCH_SENTRY_SOURCE to pinned Sentry")
+def test_pinned_sentry_declares_runtime_version_separately_from_package_metadata(monkeypatch):
+    root = Path(os.environ["STOOPWATCH_SENTRY_SOURCE"])
+    assert tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"] == "0.0.0"
+    path = root / "src/sentry/__init__.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    # Evaluate only the actual upstream version declarations, without starting
+    # Sentry or running its initialization hooks.
+    declarations = [node for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id in {"VERSION", "__version__"}
+                            for target in node.targets)]
+    namespace = {}
+    exec(compile(ast.Module(body=declarations, type_ignores=[]), str(path), "exec"), namespace)
+    assert namespace["__version__"] == checks.TESTED_SENTRY_VERSION
+    modules = contracts(monkeypatch)
+    modules["sentry"] = {"__version__": namespace["__version__"]}
+    with override_settings(**CONFIG):
+        assert checks.integration_checks() == []
 
 
 def test_scheduled_execution_cannot_be_enabled_alongside_manual_hunch(monkeypatch):

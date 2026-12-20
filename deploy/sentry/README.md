@@ -162,7 +162,10 @@ sentry django check --deploy --tag stoopwatch --database default
 ```
 
 The checks report missing settings, incompatible native callable signatures and
-state fields, and warn for untested Sentry versions. With an explicit `--database`
+state fields, and warn for untested Sentry versions. Version detection uses
+`sentry.__version__`; Sentry's package metadata deliberately says `0.0.0`.
+An older shim reporting `installed: 0.0.0` needs this checker fix, not a Sentry
+version override or a silenced warning. With an explicit `--database`
 alias, a separate read-only check rejects enabled native Seer workflow configs;
 run it for every relevant Sentry cell database. Disable conflicting workflows
 through Sentry's native configuration before enabling Stoopwatch. Without the DB
