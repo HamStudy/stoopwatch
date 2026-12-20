@@ -2,6 +2,9 @@
 
 Hunch is Stoopwatch's investigation capability. It gathers evidence, proposes a fix, and produces a complete `hunch.md` handoff for an external agent. It does not edit source, execute verification commands, create branches, or publish merge requests. The optional `refine` stage makes a new complete brief from additional user guidance and the previous findings. A deterministic `handoff` stage packages an existing authorized brief without a model call or scratch checkout. Native code/PR requests use this handoff; added retry context triggers refinement and a new handoff.
 
+A previous completed brief remains downloadable while refinement is unfinished.
+Missing evidence can produce a `needs_context` report with explicit open questions.
+
 The issue-launched Hunch popup dispatches `root_cause` to `investigate` and
 `solution` to `refine` through the same durable worker queue. Reports become
 native root-cause/solution artifacts plus a Hunch status/report artifact. Native
@@ -34,7 +37,7 @@ Verified bytes are retained in the run checkpoint, so refinement does not depend
 Configured repository `verification_commands` are advisory commands included in the report context and Markdown. Hunch never executes them. The model can also propose verification commands, clearly separated from recorded observations.
 
 Deployment MCP configuration uses the `mcp_servers` list shown in the
-[README](README.md#project-context-mcp-and-skills): `transport`, an argv `command`
+[configuration guide](docs/configuration.md#mcp-servers): `transport`, an argv `command`
 or `url`, `environment`, secret references, `read_only`, stages and optional
 `tools`. The workflow generates the child-runtime `mcpServers` object from those
 validated settings; that internal shape is not the deployment schema. Deployment

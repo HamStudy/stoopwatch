@@ -6,9 +6,13 @@ The external implementation agent owns edits, check execution and publication.
 
 ## Separation of concerns
 
-- **Issue entry point:** the existing `INJECTED_SCRIPT_ASSETS` hook loads a
-  shim-owned launcher on the normal issue toolbar. It opens an owned Hunch popup;
-  no native bundle, bootstrap identity or imported runtime function is changed.
+- **Issue entry point:** the native Autofix tab displays Hunch findings. The
+  existing `INJECTED_SCRIPT_ASSETS` hook adds a separate, body-owned Hunch tools
+  panel with report/settings popups. The configured template backend and
+  client-config view adapt browser `isSelfHosted` on native issue/Seer pages;
+  server SELF_HOSTED mode and authorization remain unchanged. No native bundle
+  or imported runtime function is replaced. See the documented
+  [source-map UI regression](README.md#integration-and-known-limitations).
 - **Shim:** a separate Django package supplies URL handlers, popup/settings
   assets and evidence/dependency relays with native session, CSRF and
   authorization checks. Its Autofix adapter calls stock Sentry run queue,
@@ -16,7 +20,9 @@ The external implementation agent owns edits, check execution and publication.
 - **Native protocol adapter:** translates Autofix root-cause/solution requests to
   Hunch investigate/refine, and projects validated reports into native artifacts.
   An additional Hunch artifact carries truthful progress, report and available
-  actions. Code-change and PR requests are explicitly unsupported.
+  actions. Native code/PR/agent requests prepare a deterministic handoff; added
+  retry guidance triggers refinement first. They do not edit source, publish a
+  change or launch an external agent.
 - **Shared service:** validated configuration, signed ingress, activity reporting,
   PostgreSQL jobs/checkpoints and workers. A small capability dispatcher delegates
   workflow and artifact policy; persistence does not import Hunch.
@@ -53,8 +59,9 @@ Fresh databases initialize a randomized JavaScript-safe run-ID sequence instead
 of restarting at 1 and colliding with Sentry's retained native run history. The
 database owns that sequence; replicas and restarts never reseed it.
 A leased callback outbox waits for the Sentry run mirror, delivers the result,
-then invokes its completion hook. Delivery failures are visible and retried
-without rerunning the model. Hooks stop at investigation/proposed-fix stages.
+then invokes its completion hook. Transient failures retry without rerunning the
+model; permanent rejections become visible dead letters for operator settlement.
+Hooks stop at the requested investigation, proposed-fix or handoff milestone.
 Callback delivery is at least once: if Sentry handles a hook but its response is
 lost, retrying can repeat native webhook/notification effects. It does not repeat
 the investigation. Current access revocation or callback credential errors remain
@@ -72,8 +79,10 @@ snapshots. Run/command rows hold references; ordinary state queries do not load
 archive data. Each stage stores immutable source/skills/evidence once, separately
 from changing agent state. Completion shares existing snapshot references.
 
-Workspaces are scratch, reconstructed from database snapshots; normal stage cleanup
-removes their directories, while forced kills can leave scratch until pod deletion. Source pins and
+Workspaces are scratch, reconstructed from database snapshots. Normal stage
+cleanup removes their directories; after forced kills, maintenance reclaims
+marked scratch only once the database has fenced the command and no process holds
+its filesystem lock. Source pins and
 read provenance come from the runtime. Hunch checks that repository worktrees
 remain unchanged before committing a checkpoint or completed report. This catches
 accidental source changes by configured MCP processes; it is not an OS sandbox.

@@ -220,3 +220,106 @@ Set `sentry.base_url` to an organization-neutral Sentry origin reachable from th
 backend, normally its canonical host or internal ingress. Browser customer-domain
 routes use organization slugs; service/SCM paths use numeric IDs and must not be
 sent through an organization-specific customer-domain host.
+
+## Deployment configuration
+
+Supply the complete configuration through `STOOPWATCH_CONFIG_JSON`, or point
+`STOOPWATCH_CONFIG` at a JSON file; use one, not both. Every JSON setting is
+available through the inline variable, so Kubernetes does not require a config
+file. Start from [config.example.json](../config.example.json).
+
+Deployment secrets use references such as `{"kind":"env","name":"ZAI_API_KEY"}`
+or `{"kind":"file","path":"/run/secrets/zai-api-key"}`. Relative secret paths
+resolve beside a configuration file and are not accepted with inline JSON.
+
+The example references these backend variables:
+
+| Variable | Value |
+| --- | --- |
+| `STOOPWATCH_DATABASE_URL` | PostgreSQL URL for a dedicated database/user |
+| `SEER_API_SHARED_SECRET` | Native request/viewer signing secret shared with Sentry |
+| `SEER_RPC_SHARED_SECRET` | Completion-callback secret shared with Sentry |
+| `SCM_RPC_SHARED_SECRET` | Native SCM RPC secret shared with Sentry |
+| `STOOPWATCH_GIT_PRIVATE_KEY` | Ed25519 PKCS#8 PEM; configure its public key in Sentry |
+| `ZAI_API_KEY` | Z.ai Coding Plan account key for the example profile |
+
+`STOOPWATCH_SETTINGS_ENCRYPTION_KEY` additionally enables UI-managed credentials;
+see [credential encryption](#credential-encryption-in-kubernetes). Infrastructure
+secrets and available MCP server definitions remain deployment configuration.
+
+Provision the database and user beforehand. The service creates its `stoopwatch`
+schema, tables and indexes on startup; its role needs database CREATE permission
+and ownership/DDL privileges for that schema. It does not create the database or
+user. Use a dedicated database, even if sharing Sentry's PostgreSQL server.
+
+The example's `zai-coding` profile uses `https://api.z.ai/api/coding/paas/v4`
+with `glm-5.3-flash`. Each profile has its own model, endpoint and `credentials`
+object mapping credential fields to secret references. Top-level `api_key` is not
+accepted. `settings` passes PydanticAI generation settings; `sdk_profile` supplies
+wire compatibility overrides. OpenAI profiles select `api_mode: "chat"` or
+`"responses"`. Use the live probe to establish endpoint/tool compatibility, not
+the provider name alone.
+
+Model context/output capacities come from `catalog_provider` / `catalog_model`,
+an offline `catalog_file`, or explicit `context_window` / `output_limit`. Clear
+the catalog mapping when using explicit capacities to avoid catalog access.
+Missing or ambiguous metadata fails visibly. Optional `max_output_tokens`,
+`max_iterations` and `timeout_seconds` are operator choices; there is no hidden
+4,096-token or 50-call cap. `output_validation_retries` defaults to **2**; set it
+to 0 to reject an invalid report immediately. Repairs count toward configured
+model-call limits. Provider HTTP retries are disabled. See
+[runtime limits](../AGENT_RUNTIME.md#capacity-and-evidence-tools).
+
+`stoopwatch check-config` validates deployment configuration, resolves credentials
+and obtains model metadata without a model call. `stoopwatch probe-model --profile
+zai-coding` makes a real, billable tool-call round trip. Restart the service after
+changing deployment configuration; [UI save timing](#persistence-and-timing)
+differs.
+
+## MCP servers
+
+Define servers in the deployment's `mcp_servers` list and select their names per
+project in Hunch settings. For example:
+
+```json
+{
+  "name": "documentation",
+  "transport": "stdio",
+  "command": ["/opt/tools/documentation-mcp"],
+  "read_only": true,
+  "stages": ["investigate", "refine"],
+  "tools": ["search", "read"],
+  "environment": {},
+  "secrets": {"DOCS_TOKEN":{"kind":"env","name":"DOCS_TOKEN"}}
+}
+```
+
+HTTP MCP uses `transport: "http"`, `url` and optional secret-reference `headers`.
+Static headers/environment provide authentication; interactive MCP OAuth
+enrollment is not implemented. Install stdio executables and dependencies in the
+backend image. Skills and MCP sources may need additional outbound access.
+
+Every server must explicitly be `read_only`. This is an operator assertion, not
+a sandbox or a guarantee from MCP annotations. Tool allowlists and stage choices
+are enforced, but processes share the pod's OS user and network. Configure only
+trusted read-only tools. See [agent runtime](../AGENT_RUNTIME.md) for process,
+credential and tool-namespace boundaries.
+
+## Repository options
+
+`use_linked_repositories: true` uses repositories associated through Sentry
+without another mapping. Set it to false to require explicit repository IDs.
+Entries may override branches and suggest verification commands:
+
+```json
+{
+  "repository_id": 123,
+  "branch": "main",
+  "verification_commands": ["pytest -q"]
+}
+```
+
+Commands are advisory context for the receiving agent; Hunch does not execute
+them. Missing repositories produce collection warnings and can leave an
+issue-only brief with explicit evidence gaps. Source access is still authorized
+through Sentry; an explicit ID grants no access by itself.
