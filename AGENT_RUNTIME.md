@@ -2,13 +2,14 @@
 
 Hunch is Stoopwatch's investigation capability. It gathers evidence, proposes a fix, and produces a complete `hunch.md` handoff for an external agent. It does not edit source, execute verification commands, create branches, or publish merge requests. The optional `refine` stage makes a new complete brief from additional user guidance and the previous findings.
 
-The native Sentry issue panel dispatches `root_cause` to `investigate` and
+The issue-launched Hunch popup dispatches `root_cause` to `investigate` and
 `solution` to `refine` through the same durable worker queue. Reports become
 native root-cause/solution artifacts plus a Hunch status/report artifact. Native
 run UUIDs identify Sentry's mirror; separate command request IDs and revisions
 identify refinements. Completion callbacks are delivered independently of agent
-execution, so a callback retry never makes another model call. The former
-standalone investigation page and generic run HTTP API are removed.
+execution, so a callback retry never makes another model call. The popup uses
+the Autofix API path through shim-owned handlers and stock Sentry dispatch; it
+does not use a parallel generic run HTTP API.
 
 Hunch uses **PydanticAI 2.82.0** for its tool loop, provider adapters, and MCP clients, and the official **PydanticAI Harness 0.82.0 `Skills` capability** for project guidance. Every investigation runs as a Python child process inside the existing Stoopwatch container. Stdio MCP servers are children in that same container. No Docker daemon, VM, executor service, or additional Kubernetes pod is involved.
 

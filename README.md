@@ -23,7 +23,8 @@ The implementation uses observable Sentry interfaces, not private Seer code.
 
 ```mermaid
 flowchart LR
-  U[Native Sentry issue panel / Hunch] --> B[Stoopwatch API and workers]
+  U[Sentry issue toolbar / Hunch popup] --> D[Installed Stoopwatch shim]
+  D --> B[Stoopwatch API and workers]
   B <--> P[PostgreSQL]
   B --> H[Hunch / PydanticAI agent loop]
   H --> L[Configured LLM and read-only MCP tools]
@@ -33,25 +34,29 @@ flowchart LR
   M --> E[External implementation agent]
 ```
 
-Hunch runs from Sentry's built-in issue workflow. The native Seer entry point
-becomes **Hunch** when Stoopwatch is enabled. Investigate starts the existing
-Autofix workflow; native polling displays the root cause and proposed fix.
-**Refine brief** adds guidance, **Download hunch.md** exports the latest completed
-report, and **Cancel** stops active work. The panel identifies Hunch and explains
-that the result is a handoff: it does not claim code was edited, tested or published.
+Hunch is launched from the **normal Sentry issue toolbar**. Sentry's existing
+`INJECTED_SCRIPT_ASSETS` setting loads the shim-owned launcher, which opens a
+same-origin Hunch popup with a normal-link fallback. It supports investigation,
+refinement, cancellation, visible failures and **Download hunch.md**. Findings
+are presented as a diagnosis and proposed fix for an external agent, never as
+completed edits, tests or a published change.
 
-**Hunch settings** opens a same-origin popup for provider/model selection,
-credentials, per-project/stage choices, repository associations, instructions and
-MCP selections. Saving refreshes readiness in the issue panel. Readers see useful
-setup problems; administrators can fix them there without a separate deployment
-for ordinary model credentials. See [configuration](docs/configuration.md).
+**Hunch settings** opens provider/model selection, credentials, per-project/stage
+choices, repository associations, instructions and MCP selections. Saving
+refreshes readiness. See [configuration](docs/configuration.md).
 
-This requires a **version-pinned Sentry source/frontend patch**, a separately
-packaged Django shim, and the separate Stoopwatch backend. Installing the shim
-wheel alone is insufficient. The patch makes a narrow self-hosted opt-in and
-adapts the native panel; it does not pretend the installation is Sentry SaaS or
-enable unrelated AI products. Sentry retains its own login, issue authorization,
-run records, repository associations and integration credentials.
+**No Sentry source patch, compiled-asset replacement or frontend rebuild is
+required.** Install the separate Django shim wheel and supplemental configuration
+alongside stock Sentry, and run the separate Stoopwatch backend. The shim owns
+Autofix URL handlers that call Sentry's unchanged Seer queue, run records, signed
+transport and completion callbacks. SCM uses the existing integration services.
+It does not replace imported Sentry functions or impersonate Sentry SaaS.
+
+The launcher uses a stock extension hook; the popup is **Stoopwatch's own UI**,
+not a replacement build of Sentry's React Seer panel. Sentry has no general
+extension registry for that panel. The integration targets the pinned Sentry
+version, and the toolbar anchor and internal Seer contracts need verification
+when upgrading. See the [exact integration boundaries](shim/src/stoopwatch_sentry/README.md).
 
 ## Deployment requirements
 
@@ -67,7 +72,7 @@ control operations during large transfers.
 
 | Requirement | Purpose |
 | --- | --- |
-| Sentry 26.11.0 with the native integration patch and shim wheel | Authentication, issue data and shared GitLab/GitHub integration access |
+| Stock Sentry 26.11.0 with the separate shim wheel and configuration | Authentication, issue data and shared GitLab/GitHub integration access |
 | PostgreSQL with persistent storage and backups | Durable runs, command queue, brief artifacts and workspace checkpoints |
 | Tool-capable model through a supported PydanticAI provider | Hunch's investigation loop and structured report output |
 | Python 3.13–3.14, Git and ICU in the image | Runtime, recursive source checkout and legacy skills-lock hash verification |
@@ -76,9 +81,8 @@ control operations during large transfers.
 
 There is no Docker socket/daemon, VM, Redis, per-task pod or separate agent server
 requirement. The backend runtime needs Node only if a selected MCP executable
-needs it. Building the required native Sentry frontend and running JavaScript
-development tests also need Node/pnpm in the build environment. The application
-does not build or launch containers.
+needs it. Node is also used for JavaScript development tests; Sentry itself needs
+no frontend build for this integration. The application does not build or launch containers.
 
 The default model catalog is models.dev. An offline catalog file removes that
 network dependency. Explicit model capacities can also do so when the profile's
@@ -172,17 +176,18 @@ acceptance testing; they have not been deployed by this work.
 
 ## Integrate with Sentry
 
-Follow the [installation and image build guide](deploy/sentry/README.md). It
-applies the pinned source patch, builds Sentry's frontend assets, and packages the
-shim alongside those assets in your custom Sentry image. Existing additions such
-as S3 support can remain in the base image. The backend stays a separate service;
-do not install its agent dependencies into Sentry's Python environment.
+Follow the [installation and image build guide](deploy/sentry/README.md). The
+sample image recipe installs only the shim wheel into the existing Sentry image;
+it does not copy anything over Sentry's package or static assets. Existing
+additions such as S3 support can remain in a compatible base image. The backend
+stays a separate service; do not install agent dependencies into Sentry's Python
+environment.
 
-The supplemental Sentry configuration routes `SEER_AUTOFIX_URL` to Stoopwatch,
-enables only the required issue/SCM features, and configures request, callback and
-SCM credentials. Apply it to Sentry web and worker processes. The
-[shim reference](shim/src/stoopwatch_sentry/README.md) documents the narrow owned
-routes; the native Autofix start/state endpoints remain Sentry's own.
+The supplemental configuration registers the shim app, composes its routes ahead
+of Sentry's normal URLconf, registers the launcher asset, points `SEER_AUTOFIX_URL`
+to Stoopwatch and configures viewer propagation, callbacks and SCM. Apply it to
+Sentry web and worker processes. The [shim reference](shim/src/stoopwatch_sentry/README.md)
+distinguishes shim-owned handlers from the unmodified native machinery they call.
 
 Sentry retains OAuth/provider tokens, refresh and repository associations.
 Stoopwatch uses stock SCM RPC and Git endpoints for registered repositories and
@@ -309,7 +314,7 @@ monitoring entries in the configuration JSON are required:
 ```dotenv
 STOOPWATCH_ERROR_DSN=https://YOUR_PUBLIC_KEY@YOUR_SENTRY_HOST/YOUR_PROJECT_ID
 STOOPWATCH_ENVIRONMENT=production
-STOOPWATCH_RELEASE=stoopwatch@0.3.0a1
+STOOPWATCH_RELEASE=stoopwatch@0.4.0a1
 ```
 
 The standard `SENTRY_DSN`, `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` names also
@@ -339,7 +344,7 @@ Both operator commands recheck current Sentry permissions. Export refuses to
 overwrite an existing file; omit `--output` to write Markdown to stdout.
 Argument errors print usage without reporting to Sentry. Interrupted read-only
 commands fail and can be retried explicitly with a new request; billable model
-requests are not automatically replayed after a lost worker lease. Retry or refine from the native Hunch panel; there is no retry CLI command.
+requests are not automatically replayed after a lost worker lease. Retry or refine from the Hunch popup; there is no retry CLI command.
 
 ## Verification and adoption
 
@@ -347,11 +352,12 @@ See [acceptance evidence](ACCEPTANCE.md), [architecture](IMPLEMENTATION.md) and
 [agent runtime](AGENT_RUNTIME.md). Local PostgreSQL/Git/HTTP/Django fixtures and
 live model tests do not establish installed-Sentry or Kubernetes acceptance.
 
-Release **0.3.0a1** requires matching backend/shim/native frontend artifacts and
-fresh database/configuration **schema version 2**. There is no migration from the
-previous standalone-page implementation or TypeScript application, and no legacy
-HTTP or credential aliases. Use a new dedicated database; startup rejects an old
-schema instead of changing or deleting its data. Recreate project/model settings
-for this release. Do not mix old and new backend replicas. First validate an
-isolated Sentry installation, including login/CSRF, viewer propagation and real
-GitLab repository/submodule access, before planning any production cutover.
+Release **0.4.0a1** requires matching backend/shim wheels and stock Sentry
+**26.11.0**. Database/configuration **schema version 2** remains the current
+contract; schema 1 is rejected without changing or deleting its data. There are
+no legacy HTTP or credential aliases. Do not mix application versions across
+replicas. A Sentry image carrying earlier Stoopwatch source edits must be replaced
+with an unmodified upstream base plus its useful independent additions and this
+shim. The installer does not attempt to reverse old patches. Validate the isolated
+installation, including login/CSRF, viewer propagation and real GitLab repository
+and submodule access, before production cutover.

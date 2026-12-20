@@ -157,6 +157,14 @@ class HostBoundary:
         self.calls.append(("native_mirror", group.id, run_id, run_uuid))
         return self.native_run_matches
 
+    def native_state(self, request, group):
+        self.calls.append(("native_state", group.id))
+        return self.backend
+
+    def native_dispatch(self, request, group, command):
+        self.calls.append(("native_dispatch", group.id, command))
+        return self.backend, 202
+
     def native_setup_details(self, request, group):
         return {"integration": {"ok": self.linked, "reason": None if self.linked else "integration_missing"},
                 "seerReposLinked": self.linked, "billing": {"hasAutofixQuota": True},
@@ -400,3 +408,93 @@ def test_bridge_callback_barrier_checks_native_mirror_scope_and_identity():
     assert client.post(API + 'bridge/', body, content_type='application/json', **headers).json() == {'ready': False}
     body, headers = signed_bridge({'operation': 'native_mirror', 'run_id': 19, 'run_uuid': 'bad'})
     assert client.post(API + 'bridge/', body, content_type='application/json', **headers).status_code == 400
+
+
+def test_native_issue_page_serves_hunch_and_current_csrf_without_core_ui():
+    client, csrf = browser()
+    host.group.organization = SimpleNamespace(slug="fixture-org")
+    page = "/organizations/4512603652161536/issues/12/autofix/"
+    response = client.get(page)
+    assert response.status_code == 200
+    html = response.content.decode()
+    assert "Hunch" in html and '/stoopwatch/assets/hunch.js' in html
+    assert "@@" not in html and '<script>alert("bad")</script>' not in html
+    assert response["Cache-Control"] == "private, no-store"
+    assert '/organizations/fixture-org/issues/12/' in html
+    for asset in ("hunch.js", "hunch-model.js", "hunch.css", "launcher.js", "launcher-module.js", "launcher.css"):
+        assert client.get("/stoopwatch/assets/" + asset).status_code == 200
+    assert client.get("/stoopwatch/assets/native_dispatch.py").status_code == 404
+    host.read = False
+    assert client.get(page).status_code == 403
+
+
+@pytest.mark.parametrize("asset", ["hunch.html", "settings.html"])
+def test_owned_html_uses_existing_csp_nonce_and_escapes_it(asset):
+    from django.test import RequestFactory
+    from rest_framework.request import Request
+    from stoopwatch_sentry.views import render_page
+
+    request = RequestFactory().get("/")
+    request.csp_nonce = 'native-nonce"unsafe'
+    response = render_page(Request(request), asset, {})
+    assert b'nonce="native-nonce&quot;unsafe"' in response.content
+    assert b"@@NONCE@@" not in response.content
+
+
+def test_native_start_and_read_are_shim_owned_with_current_access_and_csrf():
+    client, csrf = browser()
+    endpoint = PAGE.removesuffix("setup/")
+    host.backend = {"autofix": None}
+    assert client.get(endpoint).json() == {"autofix": None}
+    assert host.calls[-1] == ("native_state", 12)
+    assert client.post(endpoint, '{}', content_type='application/json').status_code == 403
+    response = client.post(endpoint, '{"step":"root_cause"}', content_type='application/json', HTTP_X_CSRFTOKEN=csrf)
+    assert response.status_code == 202
+    assert host.calls[-1] == ("native_dispatch", 12, {"step": "root_cause"})
+    host.run_write = False
+    assert client.post(endpoint, '{}', content_type='application/json', HTTP_X_CSRFTOKEN=csrf).status_code == 403
+    assert client.get(endpoint).status_code == 200
+    host.ai = False
+    assert client.get(endpoint).status_code == 403
+
+
+@pytest.mark.parametrize("body", [
+    {"step": []}, {"step": "code_changes"}, {"step": "solution"}, {"step": "root_cause", "enable_coding": True},
+    {"run_id": 7}, {"run_id": 7, "hunch_request_id": "bad", "hunch_expected_revision": 2},
+    {"run_id": 7, "hunch_request_id": str(uuid4()), "hunch_expected_revision": True},
+    {"hunch_request_id": str(uuid4()), "hunch_expected_revision": 0},
+    {"run_id": 7, "sentry_run_id": str(uuid4())}, {"user_context": {"private": "value"}},
+])
+def test_native_commands_reject_unsupported_and_ambiguous_requests(body):
+    client, csrf = browser()
+    host.calls.clear()
+    response = client.post(PAGE.removesuffix("setup/"), json.dumps(body), content_type='application/json',
+                           HTTP_X_CSRFTOKEN=csrf)
+    assert response.status_code == 400
+    assert not any(call[0] == "native_dispatch" for call in host.calls)
+
+
+def test_native_refinement_preserves_command_identity_without_native_model_changes():
+    client, csrf = browser()
+    command = {"step": "solution", "run_id": "7", "user_context": "Review the tests",
+               "hunch_request_id": str(uuid4()), "hunch_expected_revision": 2}
+    response = client.post(PAGE.removesuffix("setup/"), json.dumps(command), content_type='application/json',
+                           HTTP_X_CSRFTOKEN=csrf)
+    assert response.status_code == 202
+    assert host.calls[-1] == ("native_dispatch", 12, {**command, "run_id": 7})
+
+
+def test_disabling_shim_returns_native_issue_page_route_to_sentry():
+    from django.test import override_settings
+    from django.urls import re_path, resolve
+
+    def native_page(request):
+        return Response({"native": True})
+    fallback = re_path(r"^organizations/[^/]+/issues/[0-9]+/autofix/$", native_page)
+    page = "/organizations/4512603652161536/issues/12/autofix/"
+    for enabled in (True, False):
+        with override_settings(STOOPWATCH_ENABLED=enabled):
+            patterns = (*build_urlpatterns(host), fallback)
+            match = resolve(page, urlconf=patterns)
+            assert (match.func is native_page) is not enabled
+            assert resolve(API + "bridge/", urlconf=patterns).url_name == "stoopwatch-bridge"

@@ -6,13 +6,13 @@ The external implementation agent owns edits, check execution and publication.
 
 ## Separation of concerns
 
-- **Native UI integration:** a version-pinned Sentry patch adds a narrowly scoped
-  self-hosted opt-in and Hunch controls in the existing issue workflow. It reuses
-  native Autofix dispatch, polling, result cards and run mirrors; hosted mode is
-  unchanged.
-- **Shim:** separately packaged Django setup, settings, cancel/download and
-  evidence/dependency routes with native session, CSRF and authorization checks.
-  It adds no Sentry tables or parallel investigation page.
+- **Issue entry point:** the existing `INJECTED_SCRIPT_ASSETS` hook loads a
+  shim-owned launcher on the normal issue toolbar. It opens an owned Hunch popup;
+  no native bundle, bootstrap identity or imported runtime function is changed.
+- **Shim:** a separate Django package supplies URL handlers, popup/settings
+  assets and evidence/dependency relays with native session, CSRF and
+  authorization checks. Its Autofix adapter calls stock Sentry run queue,
+  transport, mirror and state primitives. It adds no Sentry tables.
 - **Native protocol adapter:** translates Autofix root-cause/solution requests to
   Hunch investigate/refine, and projects validated reports into native artifacts.
   An additional Hunch artifact carries truthful progress, report and available
@@ -90,11 +90,15 @@ there are no hidden repository/file/output truncation policies. Optional executi
 budgets are deployment choices. Skills supply context, not executable permission.
 
 The backend and shim use separate wheels because Sentry's dependencies differ.
-The shim and native source patch are custom integration code, not an official
-upstream plugin API. Matching source/frontend/backend artifacts are required.
-There is no standalone issue page, generic run HTTP API or legacy credential
-reader. Database/configuration schema 2 is a fresh-install contract; schema 1 is
-rejected without migration or data deletion.
+The shim uses an existing script setting and Django URLconf composition. Seer
+run/SCM functions are pinned internal contracts, not a stable third-party plugin
+API. The native hosted client has a product-access gate; the shim's authorized
+handlers call its unchanged lower-level run/transport primitives without altering
+that gate. UI extensions belong entirely to Stoopwatch and do not change Sentry's
+React component implementation. Matching backend/shim artifacts are required.
+There is no generic run HTTP API or legacy credential reader. Database/configuration
+schema 2 remains the current contract; schema 1 is rejected without migration or
+data deletion. A source-patched Sentry image must be replaced by an unmodified base.
 Source pins and auth fixtures document the contracts tested for Sentry 26.11.0.
 
 The project has no production migration/cutover mechanism. Installed-Sentry,

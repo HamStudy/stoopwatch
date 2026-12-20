@@ -113,6 +113,14 @@ class SentryHost:
             run__seer_run_state_id=run_id, group_id=group.id, project_id=group.project_id,
         ).exists()
 
+    def native_dispatch(self, request, group, command):
+        from .native_dispatch import dispatch
+        return dispatch(request, group, command)
+
+    def native_state(self, request, group):
+        from .native_dispatch import read
+        return read(request, group)
+
     def native_setup_details(self, request, group):
         from sentry.seer.endpoints.group_autofix_setup_check import GroupAutofixSetupCheck
         return GroupAutofixSetupCheck().get(request, group).data

@@ -173,16 +173,17 @@ settings are ordinary nonsecret configuration and must not contain credentials.
 
 ## Release and popup behavior
 
-Use matching **0.3.0a1** backend and shim wheels with the pinned native frontend
-patch. This is a breaking release using fresh database/configuration schema 2.
-There is no automatic upgrade, legacy credential envelope, or top-level `api_key`
-alias. Preserve the old database separately if needed; point this release at a
-new dedicated database and recreate its settings. All replicas must use the same
-release, configuration and encryption key.
+Use matching **0.4.0a1** backend and shim wheels with stock Sentry **26.11.0**
+and the supplemental configuration. No Sentry source patch or frontend rebuild
+is required. Database/configuration schema 2 remains the current contract; older
+schema 1 is rejected without migration. There is no legacy credential envelope or
+top-level `api_key` alias. All replicas must use the same release, configuration
+and encryption key.
 
 When opened from Hunch, settings runs in a same-origin popup. An acknowledged
-save notifies only its opener; no credential values are included. The native
-panel rechecks readiness after saves and when the popup closes. If popups are
-blocked, the panel offers a normal settings link. Unsaved changes are protected
+save notifies only its opener; no credential values are included. The Hunch
+popup rechecks readiness after saves and when the popup closes. If popups are
+blocked, the popup offers a normal settings link. Unsaved changes are protected
 when closing, reloading or switching profiles. The standalone settings URL above
-also works; the former standalone issue investigation page has been removed.
+also works. Investigation is launched from the normal issue toolbar; no separate
+bookmark is required.

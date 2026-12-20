@@ -1,20 +1,35 @@
-"""Hunch readiness on Sentry's native setup endpoints.
-
-Workflow requests stay on Sentry's own Autofix endpoints. Only setup needs the
-local model configuration that the hosted product does not know about.
-"""
+"""Shim-owned native Autofix routes using unmodified Sentry run contracts."""
 
 from django.middleware.csrf import get_token
 from django.urls import re_path
 from rest_framework.exceptions import ParseError
 
+from .native_dispatch import command_body
+from .permissions import InvestigationWriteVisibility
 from .security import scope_for
 from .views import SafeErrors, private_response
 
 
 def build_native_urlpatterns(host):
+    class InvestigationPermission(host.group_permission):
+        # Match native Autofix analysis scopes without its hosted-product gate.
+        scope_map = {**host.group_permission.scope_map, "POST": ["event:write", "event:admin", "seer:write"]}
+
+    class Investigation(SafeErrors, host.group_endpoint):
+        permission_classes = (InvestigationPermission,)
+        http_method_names = ["get", "post", "head", "options"]
+
+        def get(self, request, group):
+            host.authorize(request, group)
+            return private_response(host.native_state(request, group))
+
+        def post(self, request, group):
+            host.authorize(request, group, write=True)
+            result, status = host.native_dispatch(request, group, command_body(request.data))
+            return private_response(result, status)
+
     class GroupSetup(SafeErrors, host.group_endpoint):
-        permission_classes = (host.group_permission,)
+        permission_classes = (host.group_permission, InvestigationWriteVisibility)
 
         def get(self, request, group):
             host.authorize(request, group)
@@ -46,6 +61,8 @@ def build_native_urlpatterns(host):
             }})
 
     return [
+        re_path(r"^api/0/organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/autofix/$",
+                host.decorate(Investigation).as_view(), name="stoopwatch-autofix"),
         re_path(r"^api/0/organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/autofix/setup/$",
                 host.decorate(GroupSetup).as_view(), name="stoopwatch-autofix-setup"),
         re_path(r"^api/0/organizations/(?P<organization_id_or_slug>[^/]+)/seer/setup-check/$",

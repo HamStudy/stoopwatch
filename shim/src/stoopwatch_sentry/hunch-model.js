@@ -1,0 +1,88 @@
+/** Native Autofix transport and Hunch artifact validation, independent of the DOM. */
+export class HunchError extends Error {
+  constructor(message, status = 0, uncertain = false) { super(message); this.status = status; this.uncertain = uncertain; }
+}
+
+export function hunchState(response) {
+  const run = response?.autofix;
+  if (run === null) return null;
+  if (!run || !Array.isArray(run.blocks)) throw new HunchError("Sentry returned an unreadable investigation. Refresh to retry.");
+  if ((run.run_id === null || Number.isSafeInteger(run.run_id) && run.run_id > 0) && typeof run.sentry_run_id === "string" && typeof run.stoopwatch?.mirror_pending === "boolean" &&
+      typeof run.stoopwatch.mirror_failed === "boolean" && (run.stoopwatch.mirror_pending || run.stoopwatch.mirror_failed || run.stoopwatch.mirror_unavailable === true)) {
+    return {sentry_run_id: run.sentry_run_id, native_status: run.status, ...run.stoopwatch};
+  }
+  const value = run.blocks.flatMap(block => block.artifacts || []).findLast(item => item.key === "hunch")?.data;
+  if (!value || !Number.isSafeInteger(value.run_id) || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      !["queued", "running", "completed", "failed", "cancelled"].includes(value.status) ||
+      !["investigate", "refine"].includes(value.current_stage) || !Number.isSafeInteger(value.owner_user_id) ||
+      ["brief_available", "can_cancel", "can_refine", "delivery_pending"].some(key => typeof value[key] !== "boolean")) {
+    throw new HunchError("This run has no readable Hunch report. Start a new investigation or check the Stoopwatch service version.");
+  }
+  return {...value, sentry_run_id: run.sentry_run_id};
+}
+
+export function setupState(response) {
+  const value = response?.stoopwatch;
+  if (!value || typeof value.ready !== "boolean" || typeof value.can_write !== "boolean" || !Array.isArray(value.problems)) {
+    throw new HunchError("Hunch setup is unavailable. Check that the matching Stoopwatch shim is installed.");
+  }
+  return value;
+}
+
+export const runIdentity = state => state?.sentry_run_id || state?.run_id || null;
+export const isActive = state => !!state && (["queued", "running"].includes(state.status) || state.mirror_pending && !state.mirror_failed);
+export const needsPolling = state => isActive(state) || !!state?.delivery_pending;
+
+export class HunchApi {
+  constructor({api, extras, csrf}, fetcher = globalThis.fetch) {
+    this.api = api; this.extras = extras; this.csrf = csrf; this.fetcher = fetcher;
+  }
+  async request(url, {method = "GET", body, markdown = false, signal} = {}) {
+    const mutation = !["GET", "HEAD"].includes(method);
+    let response;
+    try {
+      response = await this.fetcher.call(globalThis, url, {method, credentials: "same-origin", signal,
+        headers: {Accept: markdown ? "text/markdown" : "application/json", ...(mutation ? {"X-CSRFToken": this.csrf} : {}),
+          ...(body === undefined ? {} : {"Content-Type": "application/json"})},
+        ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new HunchError("The service could not be reached. Refresh to check the investigation before retrying.", 0, mutation);
+    }
+    if (markdown && response.ok) {
+      if (!response.headers.get("Content-Type")?.startsWith("text/markdown")) throw new HunchError("The service did not return a Markdown brief.");
+      return response.text();
+    }
+    let data;
+    try { data = await response.json(); } catch {
+      throw new HunchError("The service returned an unreadable response. Refresh to check the investigation.", response.status, mutation);
+    }
+    if (!response.ok) {
+      const message = response.status === 409 ? "The investigation changed elsewhere. Refresh and review its current state; your context has been kept."
+        : response.status === 401 || response.status === 403 ? "Your current Sentry session or permissions do not allow this operation. Sign in again or check project access."
+          : typeof data.message === "string" ? data.message : typeof data.detail === "string" ? data.detail : "The operation failed. Check the service logs and refresh.";
+      throw new HunchError(message, response.status, mutation && response.status >= 500);
+    }
+    return data;
+  }
+  setup() { return this.request(this.api + "setup/").then(setupState); }
+  state() { return this.request(this.api + "?mode=explorer").then(hunchState); }
+  start(body) { return this.request(this.api + "?mode=explorer", {method: "POST", body}); }
+  cancel(body) { return this.request(this.extras + "cancel/", {method: "POST", body}); }
+  brief(runId) { return this.request(this.extras + "brief/", {method: "POST", body: {run_id: runId}, markdown: true}); }
+}
+
+export class PendingAction {
+  constructor(uuid = () => crypto.randomUUID()) { this.uuid = uuid; this.pending = null; }
+  body(action, state, instruction) {
+    const step = action === "refine" || action === "retry" && state?.current_stage === "refine" ? "solution" : "root_cause";
+    const body = {step, ...(instruction.trim() ? {user_context: instruction.trim()} : {})};
+    if (action === "start") return body;
+    if (!state) throw new HunchError("Refresh the investigation before continuing.");
+    const key = JSON.stringify([action, state.run_id, state.revision, instruction.trim()]);
+    if (this.pending?.key !== key) this.pending = {key, id: this.uuid()};
+    if (action === "cancel") return {run_id: state.run_id, request_id: this.pending.id, expected_revision: state.revision};
+    return {...body, run_id: state.run_id, hunch_request_id: this.pending.id, hunch_expected_revision: state.revision};
+  }
+  accepted() { this.pending = null; }
+}

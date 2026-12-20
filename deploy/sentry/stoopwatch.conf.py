@@ -7,6 +7,13 @@ from pathlib import Path
 INSTALLED_APPS = (*INSTALLED_APPS, "stoopwatch_sentry.apps.StoopwatchSentryConfig")
 ROOT_URLCONF = "stoopwatch_sentry.urls"
 STOOPWATCH_ENABLED = os.environ.get("STOOPWATCH_ENABLED", "true").lower() == "true"
+# Stock Sentry renders these configured script URLs with its normal CSP nonce.
+# The asset belongs to the shim; no native JavaScript or bootstrap values change.
+if STOOPWATCH_ENABLED:
+    INJECTED_SCRIPT_ASSETS = [
+        *INJECTED_SCRIPT_ASSETS,
+        "/stoopwatch/assets/launcher.js?v=0.4.0a1",
+    ]
 STOOPWATCH_URL = os.environ["STOOPWATCH_URL"]
 STOOPWATCH_TIMEOUT = float(os.environ.get("STOOPWATCH_TIMEOUT", "30"))
 

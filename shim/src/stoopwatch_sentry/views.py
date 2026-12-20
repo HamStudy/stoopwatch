@@ -6,12 +6,13 @@ from importlib.resources import files
 from uuid import UUID
 
 from django.conf import settings
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import Http404, HttpResponse, StreamingHttpResponse
 from django.middleware.csrf import get_token
 from django.urls import re_path
 from rest_framework.exceptions import APIException, NotFound, ParseError, PermissionDenied
 from rest_framework.response import Response
 
+from .permissions import InvestigationWriteVisibility
 from .security import browser_value, integer, object_body, scope_for, verify_body_signature
 
 logger = logging.getLogger("stoopwatch.shim")
@@ -35,7 +36,9 @@ def private_response(body, status=200):
 
 def render_page(request, asset, values):
     page = files("stoopwatch_sentry").joinpath(asset).read_text()
-    for key, value in {"@@CSRF@@": get_token(request._request), **values}.items():
+    substitutions = {"@@CSRF@@": get_token(request._request),
+                     "@@NONCE@@": getattr(request._request, "csp_nonce", ""), **values}
+    for key, value in substitutions.items():
         page = page.replace(key, html.escape(str(value), quote=True))
     response = HttpResponse(page, content_type="text/html; charset=utf-8")
     response["Cache-Control"] = "private, no-store"
@@ -49,7 +52,20 @@ def build_urlpatterns(host):
                      "POST": ["event:read", "event:write", "event:admin"]}
 
     class Base(SafeErrors, host.group_endpoint):
-        permission_classes = (Permission,)
+        permission_classes = (Permission, InvestigationWriteVisibility)
+
+    class InvestigationPage(Base):
+        def get(self, request, group):
+            host.authorize(request, group)
+            organization_id = group.project.organization_id
+            organization_slug = getattr(getattr(group, "organization", None), "slug", None) or organization_id
+            prefix = f"/api/0/organizations/{organization_id}/issues/{group.id}/"
+            return render_page(request, "hunch.html", {
+                "@@API@@": prefix + "autofix/", "@@EXTRAS@@": prefix + "stoopwatch/",
+                "@@ISSUE_URL@@": f"/organizations/{organization_slug}/issues/{group.id}/",
+                "@@ISSUE@@": getattr(group, "qualified_short_id", None) or group.title or str(group.id),
+                "@@USER_ID@@": request.user.id,
+            })
 
     class Brief(Base):
         def post(self, request, group):
@@ -172,15 +188,21 @@ def build_urlpatterns(host):
             return StreamingHttpResponse(result.content, status=result.status_code, headers=result.headers)
 
     def asset(request, name):
-        if name not in {"settings.js", "settings-model.js", "settings.css"}:
-            raise NotFound()
+        if name not in {"settings.js", "settings-model.js", "settings.css", "hunch.js", "hunch-model.js",
+                        "hunch.css", "launcher.js", "launcher-module.js", "launcher.css"}:
+            raise Http404()
         content_type = "application/javascript" if name.endswith(".js") else "text/css"
         response = HttpResponse(files("stoopwatch_sentry").joinpath(name).read_bytes(), content_type=content_type)
         response["X-Content-Type-Options"] = "nosniff"
         return response
 
+    page_patterns = [
+        re_path(r"^organizations/(?P<organization_id_or_slug>[^/]+)/issues/(?P<issue_id>[0-9]+)/autofix/$",
+                host.decorate(InvestigationPage).as_view(), name="stoopwatch-investigation"),
+    ] if getattr(settings, "STOOPWATCH_ENABLED", False) else []
     return [
-        re_path(r"^stoopwatch/assets/(?P<name>settings\.(?:js|css)|settings-model\.js)$", asset, name="stoopwatch-asset"),
+        *page_patterns,
+        re_path(r"^stoopwatch/assets/(?P<name>[a-z-]+\.(?:js|css))$", asset, name="stoopwatch-asset"),
         re_path("^" + API_PREFIX + "brief/$", host.decorate(Brief).as_view(), name="stoopwatch-brief"),
         re_path("^" + API_PREFIX + "cancel/$", host.decorate(Cancel).as_view(), name="stoopwatch-cancel"),
         re_path("^" + API_PREFIX + "bridge/$", host.decorate(Bridge).as_view(), name="stoopwatch-bridge"),

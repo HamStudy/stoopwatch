@@ -4,6 +4,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import test_shim  # noqa: F401 -- initialize the shared Django/DRF test boundary
 from django.test import override_settings
 from rest_framework.exceptions import NotFound, PermissionDenied
 from stoopwatch_sentry.host import SentryHost
@@ -167,3 +168,52 @@ def test_probe_proxy_uses_explicit_budget_while_regular_requests_keep_deployment
     assert calls[0][1]["timeout"] == 100
     assert calls[1][1]["timeout"] == 30
     assert calls[0][1]["retries"] == 0
+
+
+@pytest.mark.parametrize("failed,state_id", [(False, None), (True, None), (True, 19)])
+def test_native_read_reports_unacknowledged_mirror_instead_of_losing_run(monkeypatch, failed, state_id):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from stoopwatch_sentry.native_dispatch import read
+
+    run = SimpleNamespace(uuid=uuid4(), seer_run_state_id=state_id, mirror_status="failed" if failed else "pending", user_id=7)
+    query = Mock()
+    query.filter.return_value = query.select_related.return_value = query.order_by.return_value = query
+    query.first.return_value = SimpleNamespace(run=run)
+    fetch = Mock(side_effect=AssertionError("Pending native mirrors have no backend state ID"))
+    module(monkeypatch, "sentry.auth.principal", acting_user_id=lambda _: 7)
+    module(monkeypatch, "sentry.seer.agent.client_utils", fetch_run_status=fetch)
+    module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
+           SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
+    result = read(SimpleNamespace(user=object()), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
+    assert result["autofix"]["sentry_run_id"] == str(run.uuid)
+    assert result["autofix"]["run_id"] == state_id
+    assert result["autofix"]["status"] == ("error" if failed else "processing")
+    assert result["autofix"]["stoopwatch"]["mirror_pending"] is not failed
+    assert result["autofix"]["stoopwatch"]["mirror_failed"] is failed
+    assert "run__seer_run_state_id__isnull" not in query.filter.call_args.kwargs
+    fetch.assert_not_called()
+
+
+def test_native_read_ignores_other_services_mirrors_before_requesting_backend(monkeypatch):
+    from unittest.mock import Mock
+
+    from stoopwatch_sentry.native_dispatch import read
+
+    unrelated = SimpleNamespace(run=SimpleNamespace(referrer="issue_details", seer_run_state_id=19))
+    query = Mock()
+    def filtered(**fields):
+        matches = fields.get("run__referrer") in (None, unrelated.run.referrer)
+        query.first.return_value = unrelated if matches else None
+        return query
+    query.filter.side_effect = filtered
+    query.select_related.return_value = query.order_by.return_value = query
+    fetch = Mock(side_effect=AssertionError("Other service runs must not be read as Hunch runs"))
+    module(monkeypatch, "sentry.auth.principal", acting_user_id=lambda _: 7)
+    module(monkeypatch, "sentry.seer.agent.client_utils", fetch_run_status=fetch)
+    module(monkeypatch, "sentry.seer.models.run", SeerAgentRun=SimpleNamespace(objects=query),
+           SeerRunMirrorStatus=SimpleNamespace(FAILED="failed"))
+    result = read(SimpleNamespace(user=object()), SimpleNamespace(id=12, project_id=4, organization=SimpleNamespace(id=11)))
+    assert result == {"autofix": None}
+    fetch.assert_not_called()

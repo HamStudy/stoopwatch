@@ -1,8 +1,8 @@
 """Execute pinned Sentry's actual contracts without starting its infrastructure.
 
-Set STOOPWATCH_SENTRY_SOURCE to a Sentry 26.11 checkout with our source patch.
-Only framework/database/HTTP boundaries are stubbed; the serializer, trigger,
-dispatch, payload model, continuation client and completion decisions are real.
+Set STOOPWATCH_SENTRY_SOURCE to an unmodified Sentry 26.11 checkout.
+Framework/database/HTTP boundaries are stubbed; the native payload model,
+outbox enqueue, state model and completion decisions are real.
 """
 
 import ast
@@ -20,14 +20,14 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+import test_shim  # noqa: F401 -- initialize the shared Django/DRF test boundary
 from pydantic import BaseModel, Field
-from rest_framework import serializers
 
 from stoopwatch.domain import Actor, Principal
 from stoopwatch.native_seer import HOOK, FeatureRequest, project_state
 
 SOURCE = os.getenv("STOOPWATCH_SENTRY_SOURCE")
-pytestmark = [pytest.mark.skipif(not SOURCE, reason="Set STOOPWATCH_SENTRY_SOURCE to the patched pinned Sentry checkout"),
+pytestmark = [pytest.mark.skipif(not SOURCE, reason="Set STOOPWATCH_SENTRY_SOURCE to the pristine pinned Sentry checkout"),
               pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20"),
               pytest.mark.filterwarnings("ignore:Valid config keys have changed in V2:UserWarning")]
 
@@ -100,93 +100,183 @@ def test_actual_state_model_preserves_hunch_artifact_and_hook_stops(native, monk
     forbidden.assert_not_called()
 
 
-def test_actual_serializer_trigger_dispatch_and_continuation_preserve_typed_identity(native):
-    class SerializerBase(serializers.Serializer):
-        @classmethod
-        def __class_getitem__(cls, _):
-            return cls
+def test_shim_dispatch_uses_unmodified_native_payload_outbox_and_continuation(native, monkeypatch):
+    from contextlib import nullcontext
+
+    from stoopwatch_sentry.native_dispatch import command_body, dispatch
 
     class HookModel(BaseModel):
         module_path: str
         call_on_failure: bool
 
-    native.update(CamelSnakeSerializer=SerializerBase, serializers=serializers,
-        settings=SimpleNamespace(STOOPWATCH_ENABLED=True), USER_CONTEXT_MAX_LENGTH=10000,
-        OnCompletionHookDefinition=HookModel)
-    serializer_type = select("endpoints/group_ai_autofix.py", "ExplorerAutofixRequestSerializer", native)
-    request_id, mirror = uuid4(), uuid4()
-    serializer = serializer_type(data={"step": "solution", "run_id": 7, "user_context": "Consider tests",
-        "hunch_request_id": str(request_id), "hunch_expected_revision": 4})
-    assert serializer.is_valid(), serializer.errors
-    data = serializer.validated_data
-    assert data["hunch_request_id"] == request_id
-
+    native.update(OnCompletionHookDefinition=HookModel)
     for name in ("RepoPin", "RCAStepArgs", "SolutionStepArgs", "CodeChangesStepArgs", "PrIterationStepArgs",
-                 "AutofixFeaturePayload", "AutofixSingleRunPrInternalSettings", "AutofixSingleRunFeaturePayload"):
+                 "AutofixFeaturePayload"):
         if name == "RCAStepArgs":
             repo_pin = native["RepoPin"]
             native["RepoPins"] = dict[str, repo_pin]
         model = select("autofix/feature/models.py", name, native)
         model.model_rebuild()
-    select("autofix/feature/dispatch.py", "AutofixFeatureArgs", native)
-    select("autofix/feature/dispatch.py", "trigger_autofix_feature", native)
-    trigger = select("autofix/autofix_agent.py", "trigger_autofix_agent", native)
-    continuation = select("agent/client.py", "SeerAgentClient", native, member="continue_feature_run")
-    wires = []
-    run = SimpleNamespace(uuid=mirror, seer_run_state_id=7, update=Mock())
+    assert "hunch_request_id" not in native["AutofixFeaturePayload"].model_fields
+    assert "hunch_expected_revision" not in native["AutofixFeaturePayload"].model_fields
 
-    class Client:
-        viewer_context = None
-        def __init__(self, **_):
-            pass
-        def _build_agent_run_options(self):
-            return {}
-        def continue_feature_run(self, **kwargs):
-            return continuation(self, **kwargs)
-        def start_feature_run(self, *, feature_id, payload, **_):
-            capture({"feature_id": feature_id, "payload": payload, "ref": str(mirror),
-                     "external_idempotency_key": str(mirror)})
-            return run
+    def install(name, **values):
+        module = ModuleType(name)
+        module.__dict__.update(values)
+        monkeypatch.setitem(sys.modules, name, module)
 
-    def capture(body, **_):
-        # The outbox uses a JSON field, so no UUID objects may escape payloads.
+    run = SimpleNamespace(id=1, uuid=uuid4(), seer_run_state_id=7, mirror_status="live",
+                          update=Mock(), refresh_from_db=Mock())
+    mirror = SimpleNamespace(run=run, source="autofix")
+    mirrors, wires = [], []
+    class Outbox:
+        def __init__(self, **values):
+            self.values = values
+        def save(self):
+            body = self.values["payload"]["body"]
+            wires.append(json.loads(json.dumps({**body, "ref": str(run.uuid),
+                "external_idempotency_key": str(run.uuid)})))
+    class FlushError(Exception):
+        pass
+    run_type = SimpleNamespace(FEATURE_RUN=SimpleNamespace(value="feature_run"))
+    create_run = Mock(return_value=run)
+    native.update(SeerRun=SimpleNamespace(objects=SimpleNamespace(create=create_run)),
+        outbox_context=lambda *_a, **_k: nullcontext(), transaction=SimpleNamespace(atomic=lambda **_: nullcontext()),
+        router=SimpleNamespace(db_for_write=lambda _: "default"), CellOutbox=Outbox,
+        OutboxScope=SimpleNamespace(SEER_SCOPE="seer"), OutboxCategory=SimpleNamespace(SEER_RUN_CREATE="create"),
+        _sanitize_json_strings=lambda value: value, OutboxFlushError=FlushError, OutboxDatabaseError=FlushError,
+        SeerRunMirrorStatus=SimpleNamespace(LIVE="live", FAILED="failed"), now=lambda: None)
+    enqueue = select("agent/client_utils.py", "enqueue_seer_run", native)
+    def continue_request(body, **kwargs):
         wires.append(json.loads(json.dumps(body)))
         return SimpleNamespace(status=200)
-
-    native.update(SeerAgentClient=Client, SeerFeatureRunWireRequest=dict, AgentRunOptions=dict,
-        FEATURE_ID="autofix", SINGLE_RUN_FEATURE_ID="autofix_single_run",
-        check_autofix_billing=lambda *_a, **_k: False, should_use_single_run=lambda *_a, **_k: False,
-        extract_hook_definition=lambda *_a, **_k: HookModel(module_path=HOOK, call_on_failure=True),
-        collect_user_org_context=lambda *_a, **_k: {}, get_event_matched_project_repo_ids=lambda *_: [],
-        get_proxy_headers=lambda: None, require_autofix_run_for_group=lambda *_: SimpleNamespace(run=run, source="autofix"),
-        _assert_existing_run_belongs_to_group=lambda *_: None, _handle_step_started_events=lambda *_a, **_k: None,
-        make_feature_run_request=capture, now=lambda: None,
-        NoSeerQuotaException=type("NoSeerQuotaException", (Exception,), {}),
-        SeerOutOfCreditsException=type("SeerOutOfCreditsException", (Exception,), {}),
-        SeerPermissionError=type("SeerPermissionError", (Exception,), {}),
-        PrIterationNoPullRequestException=type("PrIterationNoPullRequestException", (Exception,), {}))
+    install("sentry.auth.principal", acting_user_id=lambda _: 73)
+    install("sentry.seer.agent.client_utils", enqueue_seer_run=enqueue, get_proxy_headers=lambda: None,
+            make_feature_run_request=continue_request)
+    install("sentry.seer.agent.on_completion_hook", extract_hook_definition=lambda *_a, **_k:
+            HookModel(module_path=HOOK, call_on_failure=True))
+    install("sentry.seer.autofix.feature.models", **{name: native[name] for name in
+            ("AutofixFeaturePayload", "RCAStepArgs", "SolutionStepArgs")})
+    install("sentry.seer.autofix.steps", AutofixStep=native["AutofixStep"])
+    install("sentry.seer.autofix.feature.dispatch", require_autofix_run_for_group=lambda *_a, **_k: mirror)
+    install("sentry.seer.endpoints.utils", resolve_seer_run=lambda *_a, **_k: SimpleNamespace(seer_run_state_id=7))
+    install("sentry.seer.models", SeerPermissionError=type("SeerPermissionError", (Exception,), {}))
+    install("sentry.seer.models.run", SeerRunType=run_type,
+            SeerAgentRun=SimpleNamespace(objects=SimpleNamespace(create=lambda **values: mirrors.append(values))))
     group = SimpleNamespace(id=71, project_id=59, project=SimpleNamespace(id=59), organization=SimpleNamespace(id=41),
-        qualified_short_id="TEST-1", title="Example", culprit="example")
-    endpoint_path = Path(SOURCE) / "src/sentry/seer/endpoints/group_ai_autofix.py"
-    endpoint = next(node for node in ast.parse(endpoint_path.read_text()).body
-                    if isinstance(node, ast.ClassDef) and node.name == "GroupAutofixEndpoint")
-    call = next(node for node in ast.walk(endpoint) if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name) and node.func.id == "trigger_autofix_agent")
-    # Evaluate the actual endpoint expressions, so a serializer-only field that
-    # was accidentally omitted or forwarded from the wrong local also fails.
-    forwarded = {keyword.arg: eval(compile(ast.Expression(keyword.value), str(endpoint_path), "eval"), {"data": data})
-                 for keyword in call.keywords if keyword.arg in {"hunch_request_id", "hunch_expected_revision"}}
-    trigger(group, native["AutofixStep"](data["step"]), native["AutofixReferrer"].WEB, run_id=data["run_id"],
-        user_context=data["user_context"], **forwarded)
-    [wire] = wires
-    assert wire["ref"] == wire["external_idempotency_key"] == str(mirror)
-    payload = wire["payload"]
-    assert payload["hunch_request_id"] == str(request_id) and payload["hunch_expected_revision"] == 4
-    assert payload["existing_run_id"] == 7 and payload["step"] == "solution"
-    assert FeatureRequest.model_validate(wire).payload.hunch_request_id == request_id
-    native["_build_repo_pins"] = lambda *_: {"group/repository": native["RepoPin"](
-        sha="a" * 40, base_sha="a" * 40, branch="main", base_branch="main")}
-    trigger(group, native["AutofixStep"].ROOT_CAUSE, native["AutofixReferrer"].WEB)
-    initial = FeatureRequest.model_validate(wires[-1])
-    assert initial.payload.step_args["repo_pins"]["group/repository"]["sha"] == "a" * 40
-    assert "hunch_request_id" not in wires[-1]["payload"]
+                            qualified_short_id="TEST-1", title="Example", culprit="example")
+    request = SimpleNamespace(user=SimpleNamespace(id=73))
+    result, status = dispatch(request, group, command_body({"step": "root_cause"}))
+    assert status == 202 and result["sentry_run_id"] == str(run.uuid)
+    assert create_run.call_args.kwargs["referrer"] == "stoopwatch"
+    assert mirrors[0]["source"] == "autofix" and mirrors[0]["group"] is group
+    assert mirrors[0]["extras"]["stopping_point"] == "root_cause"
+    assert wires[0]["agent_run_options"]["enable_coding"] is False
+    initial = FeatureRequest.model_validate(wires[0])
+    assert initial.payload.step == initial.payload.stopping_point == "root_cause"
+    assert initial.payload.hunch_request_id is None
+    request_id = uuid4()
+    command = command_body({"step": "solution", "run_id": 7, "user_context": "Consider tests",
+                            "hunch_request_id": str(request_id), "hunch_expected_revision": 4})
+    result, status = dispatch(request, group, command)
+    assert status == 202 and len(mirrors) == 1
+    wire = FeatureRequest.model_validate(wires[-1])
+    assert wire.ref == wire.external_idempotency_key == run.uuid
+    assert wire.payload.hunch_request_id == request_id and wire.payload.hunch_expected_revision == 4
+    assert wire.payload.step == wire.payload.stopping_point == "solution"
+    assert wire.payload.existing_run_id == 7 and wire.payload.user_context == "Consider tests"
+    run.update.assert_called_once()
+
+
+@pytest.mark.parametrize("response_status", [200, 401, 403, 404, 503])
+def test_shim_read_uses_native_state_transport_and_preserves_hunch_actions(native, monkeypatch, caplog, response_status):
+    from rest_framework.exceptions import APIException
+    from stoopwatch_sentry.native_dispatch import read
+
+    path = Path(SOURCE) / "src/sentry/seer/agent/client_models.py"
+    spec = importlib.util.spec_from_file_location("stoopwatch_native_read_oracle", path)
+    models = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, models)
+    spec.loader.exec_module(models)
+    calls = []
+    def state_request(body, **kwargs):
+        calls.append((body, kwargs))
+        return SimpleNamespace(status=response_status, json=lambda: {"session": state_fixture("refine")})
+    error = select("models/seer_api_models.py", "SeerApiError", native)
+    native.update(AgentStateRequest=dict, SeerRunState=models.SeerRunState, make_agent_state_request=state_request)
+    fetch = select("agent/client_utils.py", "fetch_run_status", native)
+    run = SimpleNamespace(uuid=uuid4(), seer_run_state_id=7, mirror_status="live", user_id=73)
+    query = Mock()
+    query.filter.return_value = query.select_related.return_value = query.order_by.return_value = query
+    query.first.return_value = SimpleNamespace(run=run)
+    for name, attributes in {
+        "sentry.auth.principal": {"acting_user_id": lambda _: 73},
+        "sentry.seer.models": {"SeerApiError": error},
+        "sentry.seer.agent.client_utils": {"fetch_run_status": fetch},
+        "sentry.seer.models.run": {"SeerAgentRun": SimpleNamespace(objects=query),
+                                   "SeerRunMirrorStatus": SimpleNamespace(FAILED="failed")},
+    }.items():
+        module = ModuleType(name)
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    request, group = SimpleNamespace(user=object()), SimpleNamespace(id=71, project_id=59, organization=SimpleNamespace(id=41))
+    if response_status in {401, 403, 503}:
+        with pytest.raises(APIException) as caught:
+            read(request, group)
+        assert caught.value.status_code == (502 if response_status == 503 else response_status)
+        if response_status == 503:
+            assert "native_state_failed" in caplog.text and "upstream_status=503" in caplog.text
+        return
+    result = read(request, group)
+    assert result["autofix"]["sentry_run_id"] == str(run.uuid)
+    if response_status == 404:
+        assert result["autofix"]["stoopwatch"]["mirror_unavailable"] is True
+        assert result["autofix"]["stoopwatch"]["mirror_failed"] is False
+        assert result["autofix"]["blocks"] == []
+        assert "Start a new investigation" in result["autofix"]["stoopwatch"]["message"]
+        return
+    assert result["autofix"]["blocks"][-1]["artifacts"][0]["data"]["can_refine"]
+    assert calls == [({"run_id": 7, "organization_id": 41},
+                      {"viewer_context": {"organization_id": 41, "user_id": 73}})]
+    assert query.filter.call_args.kwargs == {"run__organization_id": 41, "run__referrer": "stoopwatch",
+                                           "source": "autofix", "group_id": 71, "project_id": 59}
+
+
+def test_shim_keeps_stock_analysis_write_scopes_without_hosted_product_permission(native):
+    from django.urls import resolve
+
+    native["GroupAiPermission"] = type("HostedPermission", (), {"scope_map": {"GET": ["event:read"]}})
+    permission = select("endpoints/group_ai_autofix.py", "GroupAutofixPermission", native)
+    route = resolve("/api/0/organizations/4512603652161536/issues/12/autofix/", urlconf=test_shim)
+    shim_permission = route.func.cls.permission_classes[0]
+    assert shim_permission.scope_map["POST"] == permission.scope_map["POST"]
+    assert not issubclass(shim_permission, native["GroupAiPermission"])
+
+
+@pytest.mark.parametrize("suffix,method", [("autofix/setup/", "GET"), ("stoopwatch/bridge/", "POST"), ("stoopwatch/cancel/", "POST")])
+def test_native_scope_audit_accepts_visibility_query_without_widening_read_admission(monkeypatch, suffix, method):
+    from django.test import override_settings
+    from django.urls import resolve
+
+    package = ModuleType("sentry")
+    package.options = SimpleNamespace(get=lambda _: True)
+    monkeypatch.setitem(sys.modules, "sentry", package)
+    path = Path(SOURCE) / "src/sentry/auth/scope_declaration.py"
+    spec = importlib.util.spec_from_file_location("stoopwatch_native_scope_oracle", path)
+    audit = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, audit)
+    spec.loader.exec_module(audit)
+    capture = Mock()
+    monkeypatch.setattr(audit, "capture_message", capture)
+    route = resolve(f"/api/0/organizations/4512603652161536/issues/12/{suffix}", urlconf=test_shim)
+    permissions = route.func.cls.permission_classes
+    assert "seer:write" not in permissions[0].scope_map[method]
+    with override_settings(SENTRY_SCOPE_HIERARCHY_MAPPING={}):
+        # Demonstrate that native auditing really notices the original gap.
+        with audit.bind_endpoint_scope_declaration(endpoint="fixture", method=method, permission_classes=permissions[:1]):
+            audit.check_scope_declaration("seer:write")
+        capture.assert_called_once()
+        capture.reset_mock()
+        with audit.bind_endpoint_scope_declaration(endpoint="fixture", method=method, permission_classes=permissions):
+            audit.check_scope_declaration("seer:write")
+        capture.assert_not_called()

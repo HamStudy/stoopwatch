@@ -59,10 +59,23 @@
     }
   ],
   "native_integration": {
-    "manifest": "deploy/sentry/frontend/manifest.json",
-    "backend_version": "0.3.0a1",
-    "shim_version": "0.3.0a1",
+    "backend_version": "0.4.0a1",
+    "shim_version": "0.4.0a1",
     "store_schema_version": 2,
-    "configuration_schema_version": 2
+    "configuration_schema_version": 2,
+    "sentry_core_modifications": false,
+    "configuration": "deploy/sentry/stoopwatch.conf.py",
+    "ui_extension_hook": "INJECTED_SCRIPT_ASSETS",
+    "url_composition": "ROOT_URLCONF",
+    "native_contracts": [
+      "enqueue_seer_run",
+      "SeerAgentRun",
+      "make_feature_run_request",
+      "fetch_run_status",
+      "SeerRunState",
+      "Seer RPC completion callbacks",
+      "SCM RPC and Git"
+    ],
+    "ui": "Shim-owned issue toolbar launcher and Hunch popup; stock frontend assets remain unchanged"
   }
 }

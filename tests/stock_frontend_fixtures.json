@@ -1,0 +1,454 @@
+{
+  "config": {
+    "theme": "light",
+    "user": {
+      "id": "1",
+      "username": "foo@example.com",
+      "email": "foo@example.com",
+      "name": "Foo Bar",
+      "isAuthenticated": true,
+      "options": {
+        "clock24Hours": false,
+        "timezone": "UTC",
+        "language": "en",
+        "theme": "system",
+        "defaultIssueEvent": "recommended",
+        "avatarType": "letter_avatar",
+        "stacktraceOrder": -1,
+        "prefersIssueDetailsStreamlinedUI": true
+      },
+      "ip_address": "127.0.0.1",
+      "hasPasswordAuth": true,
+      "authenticators": [],
+      "canReset2fa": false,
+      "dateJoined": "2020-01-01T00:00:00.000Z",
+      "emails": [],
+      "has2fa": false,
+      "identities": [],
+      "isActive": false,
+      "isManaged": false,
+      "isStaff": false,
+      "isSuperuser": false,
+      "isSuspended": false,
+      "lastActive": "2020-01-01T00:00:00.000Z",
+      "lastLogin": "2020-01-01T00:00:00.000Z",
+      "permissions": [],
+      "flags": {
+        "newsletter_consent_prompt": false
+      }
+    },
+    "messages": [],
+    "languageCode": "en",
+    "csrfCookieName": "csrf-test-cookie",
+    "cells": [],
+    "superUserCookieName": "su-test-cookie",
+    "superUserCookieDomain": ".sentry.io",
+    "validateSUForm": true,
+    "features": [],
+    "shouldPreloadData": true,
+    "signupLocalities": [
+      "us"
+    ],
+    "singleOrganization": false,
+    "enableAnalytics": false,
+    "urlPrefix": "http://localhost",
+    "needsUpgrade": false,
+    "supportEmail": "support@sentry.io",
+    "invitesEnabled": false,
+    "privacyUrl": null,
+    "termsUrl": null,
+    "isOnPremise": true,
+    "isSelfHosted": true,
+    "isSelfHostedErrorsOnly": true,
+    "sentryMode": "SELF_HOSTED",
+    "lastOrganization": "fixture-org",
+    "localities": [
+      {
+        "name": "us",
+        "url": "https://sentry.io"
+      }
+    ],
+    "gravatarBaseUrl": "https://gravatar.com",
+    "initialTrace": {
+      "baggage": "baggage",
+      "sentry_trace": "sentry_trace"
+    },
+    "dsn": null,
+    "userIdentity": {
+      "ip_address": "127.0.0.1",
+      "email": "example@example.com",
+      "id": "1",
+      "isStaff": false
+    },
+    "isAuthenticated": true,
+    "version": {
+      "current": "1.0.0-dev",
+      "latest": "1.0.0-dev",
+      "build": "test-build",
+      "upgradeAvailable": false
+    },
+    "sentryConfig": {
+      "dsn": null,
+      "tracePropagationTargets": [],
+      "allowUrls": [],
+      "release": "stock-fixture",
+      "tracesSampleRate": 0
+    },
+    "distPrefix": "/static/sentry/dist/",
+    "disableU2FForSUForm": false,
+    "apmSampling": 1,
+    "demoMode": false,
+    "customerDomain": null,
+    "links": {
+      "sentryUrl": "http://localhost",
+      "organizationUrl": "http://localhost",
+      "regionUrl": "http://localhost"
+    }
+  },
+  "organization": {
+    "id": "41",
+    "slug": "fixture-org",
+    "name": "Fixture Organization",
+    "links": {
+      "organizationUrl": "http://localhost",
+      "regionUrl": "http://localhost"
+    },
+    "access": [
+      "org:read",
+      "org:write",
+      "org:admin",
+      "org:integrations",
+      "project:read",
+      "project:write",
+      "project:releases",
+      "project:admin",
+      "team:read",
+      "team:write",
+      "team:admin",
+      "alerts:read",
+      "alerts:write"
+    ],
+    "status": {
+      "id": "active",
+      "name": "active"
+    },
+    "scrapeJavaScript": true,
+    "features": [
+      "organizations:scm-git-endpoint"
+    ],
+    "onboardingTasks": [],
+    "alertsMemberWrite": false,
+    "allowJoinRequests": false,
+    "allowMemberInvite": true,
+    "allowMemberProjectCreation": false,
+    "allowSuperuserAccess": false,
+    "allowSharedIssues": false,
+    "autoEnableCodeReview": false,
+    "autoOpenPrs": false,
+    "attachmentsRole": "member",
+    "availableRoles": [],
+    "avatar": {
+      "avatarType": "default",
+      "avatarUuid": null,
+      "avatarUrl": null
+    },
+    "dataScrubber": false,
+    "dataScrubberDefaults": false,
+    "dateCreated": "2026-12-20T01:21:26.280Z",
+    "debugFilesRole": "",
+    "defaultAutomatedRunStoppingPoint": "root_cause",
+    "defaultCodeReviewTriggers": [],
+    "defaultCodingAgentIntegrationId": null,
+    "defaultCodingAgent": "seer",
+    "defaultRole": "",
+    "enhancedPrivacy": false,
+    "eventsMemberAdmin": false,
+    "hideAiFeatures": false,
+    "isDefault": false,
+    "isDynamicallySampled": true,
+    "isEarlyAdopter": false,
+    "issueAlertsThreadFlag": false,
+    "metricAlertsThreadFlag": false,
+    "openMembership": false,
+    "pendingAccessRequests": 0,
+    "targetSampleRate": 1,
+    "quota": {
+      "accountLimit": null,
+      "maxRate": null,
+      "maxRateInterval": null,
+      "projectLimit": null
+    },
+    "relayDsnEndpoint": null,
+    "relayPiiConfig": null,
+    "require2FA": false,
+    "requiresSso": false,
+    "streamlineOnly": true,
+    "safeFields": [],
+    "samplingMode": "organization",
+    "scrubIPAddresses": false,
+    "sensitiveFields": [],
+    "aggregatedDataConsent": false,
+    "enableSeerCoding": true,
+    "storeCrashReports": 0,
+    "trustedRelays": [],
+    "defaultAutofixAutomationTuning": "off",
+    "orgRoleList": [
+      {
+        "id": "billing",
+        "name": "Billing",
+        "desc": "Can manage subscription and billing details.",
+        "isAllowed": false,
+        "isRetired": false,
+        "is_global": false,
+        "isGlobal": false,
+        "minimumTeamRole": "contributor",
+        "isTeamRolesAllowed": false
+      },
+      {
+        "id": "member",
+        "name": "Member",
+        "desc": "Members can view and act on events, as well as view most other data within the organization.",
+        "isAllowed": false,
+        "is_global": false,
+        "isGlobal": false,
+        "isRetired": false,
+        "minimumTeamRole": "contributor",
+        "isTeamRolesAllowed": true
+      },
+      {
+        "id": "admin",
+        "name": "Admin",
+        "desc": "Admin privileges on any teams of which they're a member. They can create new teams and projects, as well as remove teams and projects on which they already hold membership (or all teams, if open membership is enabled). Additionally, they can manage memberships of teams that they are members of. They cannot invite members to the organization.",
+        "isAllowed": false,
+        "is_global": false,
+        "isGlobal": false,
+        "isRetired": true,
+        "minimumTeamRole": "admin",
+        "isTeamRolesAllowed": true
+      },
+      {
+        "id": "manager",
+        "name": "Manager",
+        "desc": "Gains admin access on all teams as well as the ability to add and remove members.",
+        "isAllowed": false,
+        "is_global": true,
+        "isGlobal": true,
+        "isRetired": false,
+        "minimumTeamRole": "admin",
+        "isTeamRolesAllowed": true
+      },
+      {
+        "id": "owner",
+        "name": "Owner",
+        "desc": "Gains full permission across the organization. Can manage members as well as perform catastrophic operations such as removing the organization.",
+        "isAllowed": false,
+        "is_global": true,
+        "isGlobal": true,
+        "isRetired": false,
+        "minimumTeamRole": "admin",
+        "isTeamRolesAllowed": true
+      }
+    ],
+    "teamRoleList": [
+      {
+        "id": "contributor",
+        "name": "Contributor",
+        "desc": "...",
+        "isRetired": false,
+        "isMinimumRoleFor": ""
+      },
+      {
+        "id": "admin",
+        "name": "Team Admin",
+        "desc": "...",
+        "isRetired": false,
+        "isMinimumRoleFor": ""
+      }
+    ],
+    "hasGranularReplayPermissions": false,
+    "replayAccessMembers": []
+  },
+  "group": {
+    "activity": [],
+    "annotations": [],
+    "assignedTo": null,
+    "count": "327482",
+    "culprit": "fixture.py",
+    "firstSeen": "2026-12-19T00:00:00Z",
+    "filtered": null,
+    "hasSeen": false,
+    "id": "71",
+    "isBookmarked": false,
+    "isPublic": false,
+    "isSubscribed": false,
+    "isUnhandled": false,
+    "issueCategory": "error",
+    "issueType": "error",
+    "lastSeen": "2026-12-19T00:00:00Z",
+    "level": "warning",
+    "logger": null,
+    "metadata": {
+      "function": "fetchData",
+      "type": "RequestError"
+    },
+    "numComments": 0,
+    "participants": [],
+    "permalink": "http://localhost/organizations/fixture-org/issues/71/",
+    "platform": "python",
+    "priority": "medium",
+    "priorityLockedAt": null,
+    "seenBy": [],
+    "shareId": "",
+    "shortId": "FIXTURE-1",
+    "stats": {
+      "24h": [
+        [
+          1517281200,
+          2
+        ],
+        [
+          1517310000,
+          1
+        ]
+      ],
+      "30d": [
+        [
+          1514764800,
+          1
+        ],
+        [
+          1515024000,
+          122
+        ]
+      ]
+    },
+    "status": "unresolved",
+    "statusDetails": {},
+    "subscriptionDetails": {
+      "reason": "unknown"
+    },
+    "substatus": null,
+    "title": "Fixture error",
+    "type": "error",
+    "userCount": 35097,
+    "userReportCount": 0
+  },
+  "project": {
+    "id": "4",
+    "slug": "fixture-project",
+    "name": "Fixture Project",
+    "access": [
+      "project:read",
+      "project:write",
+      "event:read",
+      "event:write"
+    ],
+    "hasAccess": true,
+    "isMember": true,
+    "isBookmarked": false,
+    "platforms": [],
+    "team": {
+      "id": "1",
+      "slug": "team-slug",
+      "name": "Team Name",
+      "access": [
+        "team:read"
+      ],
+      "teamRole": null,
+      "isMember": true,
+      "memberCount": 0,
+      "avatar": {
+        "avatarType": "letter_avatar",
+        "avatarUuid": "32aad557d98e42139ae07385f47120c2"
+      },
+      "flags": {
+        "idp:provisioned": false
+      },
+      "externalTeams": [],
+      "projects": [],
+      "hasAccess": false,
+      "isPending": false
+    },
+    "teams": [],
+    "environments": [],
+    "features": [],
+    "dateCreated": "2026-12-20T01:21:26.279Z",
+    "firstEvent": null,
+    "firstTransactionEvent": false,
+    "hasFeedbacks": false,
+    "hasNewFeedbacks": false,
+    "hasMinifiedStackTrace": false,
+    "hasProfiles": false,
+    "hasReplays": false,
+    "hasFlags": false,
+    "hasTraceMetrics": false,
+    "hasSessions": false,
+    "hasMonitors": false,
+    "hasLogs": false,
+    "hasInsightsHttp": false,
+    "hasInsightsDb": false,
+    "hasInsightsAssets": false,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": false,
+    "hasInsightsVitals": false,
+    "hasInsightsCaches": false,
+    "hasInsightsQueues": false,
+    "hasInsightsAgentMonitoring": false,
+    "hasInsightsMCP": false,
+    "platform": "python",
+    "organization": {
+      "id": "3",
+      "slug": "org-slug"
+    },
+    "processingIssues": 0,
+    "allowedDomains": [
+      "*"
+    ],
+    "dataScrubber": false,
+    "dataScrubberDefaults": false,
+    "derivedGroupingEnhancements": "",
+    "digestsMaxDelay": 0,
+    "digestsMinDelay": 0,
+    "dynamicSamplingBiases": null,
+    "enableAutoReleaseCreation": true,
+    "fingerprintingRules": "",
+    "groupingConfig": "",
+    "groupingEnhancements": "",
+    "isInternal": false,
+    "relayPiiConfig": "",
+    "resolveAge": 0,
+    "safeFields": [],
+    "scrapeJavaScript": true,
+    "scrubIPAddresses": false,
+    "sensitiveFields": [],
+    "subjectTemplate": "",
+    "verifySSL": false,
+    "storeCrashReports": null
+  },
+  "event": {
+    "id": "dddddddddddddddddddddddddddddddd",
+    "message": "Fixture error",
+    "title": "Fixture error",
+    "metadata": {},
+    "entries": [],
+    "projectID": "4",
+    "groupID": "71",
+    "eventID": "dddddddddddddddddddddddddddddddd",
+    "dateCreated": "2026-12-19T00:00:00Z",
+    "dateReceived": "2026-12-19T00:00:00Z",
+    "tags": [],
+    "errors": [],
+    "crashFile": null,
+    "size": 0,
+    "dist": null,
+    "fingerprints": [],
+    "culprit": "",
+    "user": null,
+    "location": "",
+    "type": "error",
+    "occurrence": null,
+    "resolvedWith": [],
+    "contexts": {},
+    "platform": "python"
+  }
+}

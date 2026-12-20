@@ -1,24 +1,32 @@
 # Sentry integration for Hunch
 
-The **0.3.0a1** shim works with the matching Stoopwatch backend and the pinned
-Sentry **26.11.0** native integration patch. The wheel alone does not enable the
-native UI. Follow the [image and installation guide](../../../deploy/sentry/README.md).
-Stoopwatch is independent of Sentry; Hunch is its investigation assistant, not a
-claim of Seer feature parity. Internal `seer` names are compatibility contracts.
+The **0.4.0a1** shim works with the matching backend and **stock Sentry 26.11.0**.
+Install its separate wheel and supplemental configuration; no Sentry source,
+compiled assets, templates or imported runtime functions are modified. Follow the
+[installation guide](../../../deploy/sentry/README.md). Stoopwatch is independent
+of Sentry; Hunch is its investigation assistant, not a claim of Seer feature parity.
+Internal `seer` names are compatibility contracts.
 
-The patched native issue entry point opens **Hunch**. Sentry's own Autofix
-endpoints dispatch investigations and refinements, maintain native run records,
-and poll results. Hunch reports real progress, root-cause findings and proposed
-fixes, and offers cancellation and Markdown download. It does not claim to edit
-source, run checks or create pull requests. Unsupported repair/publication
-requests are rejected explicitly. There is no separate investigation page or
-second start/state/continue HTTP interface.
+The stock `INJECTED_SCRIPT_ASSETS` setting loads a shim-owned launcher on the
+normal issue toolbar. It opens a same-origin Hunch popup, with a normal-link
+fallback. The popup supports real status, findings, refinement, cancellation and
+Markdown download. Settings open from there. This uses a stock extension hook;
+it does not claim that the popup is Sentry's native React Seer panel.
 
-The source patch adds a narrow self-hosted opt-in and Hunch presentation. It does
-not change Sentry's hosted mode, monkey-patch imported classes, or enable unrelated
-AI features. This is custom integration code, not an official Sentry plugin API.
-The shim adds no Sentry database tables; Sentry's existing run and integration
-records remain authoritative on its side. Stoopwatch uses its own PostgreSQL DB.
+The shim's URLconf owns the Autofix start/state/setup handlers. These authorize
+through native endpoint permissions and call **unchanged Sentry primitives**:
+`enqueue_seer_run` creates native mirrors and queues dispatch transactionally;
+`make_feature_run_request` continues the same native run; `fetch_run_status`
+parses state through Sentry's `SeerRunState`. Native Seer RPC handles result and
+completion callbacks. The hosted client's product-access constructor is not
+used or changed. Hunch command identity is appended to the shim's own request
+payload after validation by the stock Autofix payload model.
+
+These are pinned internal contracts, not a stable upstream third-party API.
+Stoopwatch never changes Sentry's hosted identity or enables unrelated AI products.
+The shim adds no Sentry database tables; native run and integration records stay
+in Sentry. Stoopwatch uses a dedicated PostgreSQL database. Hunch does not edit
+source, run checks or publish changes; those requests are rejected explicitly.
 
 ## Settings from the issue panel
 
@@ -48,7 +56,9 @@ write permission can refine or cancel. Downloads recheck source access.
 
 | Route | Owner and purpose |
 | --- | --- |
-| `/api/0/organizations/<org>/issues/<issue>/autofix/` | Native Sentry start/refine/state; not replaced by the shim |
+| `/api/0/organizations/<org>/issues/<issue>/autofix/` | Shim-owned start/refine/state adapter calling the unchanged native queue, transport, mirrors and state parser |
+| `/organizations/<org>/issues/<issue>/autofix/` | Shim-owned Hunch page, also opened from the issue toolbar |
+| `/stoopwatch/assets/<asset>` | Packaged shim-only launcher, investigation and settings assets |
 | Same issue prefix + `autofix/setup/` | Shim combines actual native setup fields with Hunch readiness, actionable problems and a settings URL |
 | `/api/0/organizations/<org>/seer/setup-check/` | Shim retains native organization quota fields and adds Hunch identity/capabilities |
 | Same issue prefix + `stoopwatch/cancel/` | POST `{run_id, request_id, expected_revision}`; checks native run/issue association and proxies a stop update |
@@ -72,15 +82,14 @@ bridges. Neither bridge grants source edits or publication.
 
 The backend accepts Sentry's native Autofix feature requests under
 `/v1/automation/agent/feature/run` and native state/batch reads, and sends
-completion callbacks back to Sentry. The shim's small native setup/brief/stop extensions all share that
+completion callbacks back to Sentry. The shim's dispatch/setup/brief/stop handlers share that
 protocol adapter and the same durable Hunch queue. There is no `/api/runs/` API.
 The signed HTTP helper propagates the current viewer; the backend verifies both
 signature and viewer context. Sentry receives completion results through its
 native internal Seer RPC endpoints, using the separate callback secret.
 
 Downloads use an application-owned filename, Markdown attachment headers,
-`private, no-store` and `nosniff`. Rendered findings are untrusted text/Markdown,
-never executable HTML. An earlier completed brief remains available during
+`private, no-store` and `nosniff`. Rendered findings are untrusted text, never executable HTML. An earlier completed brief remains available during
 refinement; the panel distinguishes it from current work.
 
 ## SCM and credentials
